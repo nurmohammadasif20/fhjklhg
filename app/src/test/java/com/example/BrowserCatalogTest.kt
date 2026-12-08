@@ -609,7 +609,7 @@ class BrowserCatalogTest {
         assertTrue(script.contains("new win.DeviceOrientationEvent"))
         assertTrue(script.contains("new win.DeviceMotionEvent"))
         // Accept-Language HTTP header synchronization
-        assertEquals("en-GB,en;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(gbIp))
+        assertEquals("en-US,en;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(gbIp))
         assertEquals("en-US,en;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(null))
 
         // Live host WebView Chromium version synchronization

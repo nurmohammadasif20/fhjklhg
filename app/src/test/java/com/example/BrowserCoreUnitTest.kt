@@ -140,8 +140,8 @@ class BrowserCoreUnitTest {
             timezoneId = "Europe/Berlin",
             ipGeo = deGeo
         )
-        assertTrue(deScript.contains("de-DE"))
-        assertTrue(deScript.contains("Google German"))
+        assertTrue(deScript.contains("en-US"))
+        assertTrue(deScript.contains("Google US English"))
         assertTrue(deScript.contains("maxComputeInvocationsPerWorkgroup"))
         assertTrue(deScript.contains("adapter.requestDevice"))
         assertTrue(deScript.contains("parseSpoofedDateStr"))

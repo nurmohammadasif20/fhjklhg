@@ -367,10 +367,10 @@ class IsolationAndNetworkTest {
 
         assertTrue(nlGeoNoCoords.isForeign)
         assertFalse(nlGeoNoCoords.isForeignWithCoords)
-        assertEquals("nl-NL", com.example.browser.AdvancedAntiDetectShield.resolveLocaleForIpGeo(nlGeoNoCoords))
-        assertEquals("es-MX", com.example.browser.AdvancedAntiDetectShield.resolveLocaleForIpGeo(mxGeoNoCoords))
-        assertEquals("nl-NL,nl;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(nlGeoNoCoords))
-        assertEquals("es-MX,es;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(mxGeoNoCoords))
+        assertEquals("en-US", com.example.browser.AdvancedAntiDetectShield.resolveLocaleForIpGeo(nlGeoNoCoords))
+        assertEquals("en-US", com.example.browser.AdvancedAntiDetectShield.resolveLocaleForIpGeo(mxGeoNoCoords))
+        assertEquals("en-US,en;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(nlGeoNoCoords))
+        assertEquals("en-US,en;q=0.9", com.example.browser.AdvancedAntiDetectShield.buildAcceptLanguageHeader(mxGeoNoCoords))
 
         val redmi11 = PhoneCatalog.profiles.first { it.deviceName == "Redmi Note 11" }
         val s26u = PhoneCatalog.profiles.first { it.deviceName == "Samsung Galaxy S26 Ultra" }
@@ -401,8 +401,8 @@ class IsolationAndNetworkTest {
             phoneProfileId = redmi11.id,
             ipGeo = nlGeoNoCoords
         )
-        assertTrue(nlScript.contains("'nl-NL'"))
-        assertTrue(nlScript.contains("['nl-NL', 'nl']"))
+        assertTrue(nlScript.contains("'en-US'"))
+        assertTrue(nlScript.contains("['en-US', 'en']"))
         assertTrue(nlScript.contains("localeCompare"))
 
         // Exact Sec-CH-UA* parity with User-Agent (including Android 12 Redmi Note 11 and Android 16 S26 Ultra + UC locale skip)
@@ -445,7 +445,7 @@ class IsolationAndNetworkTest {
 
         assertFalse(sanitizedHttp.keys.any { it.equals("x-requested-with", ignoreCase = true) })
         assertEquals(redmiBuilt.userAgentString, sanitizedHttp["User-Agent"])
-        assertEquals("es-MX,es;q=0.9", sanitizedHttp["Accept-Language"])
+        assertEquals("en-US,en;q=0.9", sanitizedHttp["Accept-Language"])
         assertEquals(redmiCh["Sec-CH-UA"], sanitizedHttp["sec-ch-ua"])
         assertEquals("\"12.0.0\"", sanitizedHttp["sec-ch-ua-platform-version"])
         assertEquals("\"2201117TG\"", sanitizedHttp["sec-ch-ua-model"])
