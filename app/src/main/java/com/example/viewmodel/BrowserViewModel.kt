@@ -55,6 +55,7 @@ import com.example.data.model.TabSession
 import com.example.data.model.UserAgentType
 import com.example.data.model.XAccountEntity
 import com.example.data.model.defaultSaveColumns
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -129,6 +130,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         initialValue = AppSettings()
     )
 
+    val tunnelPoolSize: StateFlow<Int> = FreeTunnelManager.globalPoolSize
+    val isWarmingTunnelPool: StateFlow<Boolean> = FreeTunnelManager.isWarmingPool
+
     private val _osCameraGranted = MutableStateFlow(checkOsCameraPermission())
     val osCameraGranted: StateFlow<Boolean> = _osCameraGranted.asStateFlow()
 
@@ -191,6 +195,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val routingMutex = Mutex()
     private val geoSyncJobs = ConcurrentHashMap<String, Job>()
     private val routingJobsByBrowser = ConcurrentHashMap<String, Job>()
+    private val manuallyDisconnectedBrowsers = ConcurrentHashMap.newKeySet<String>()
     private val recentPickedPresetIds = ArrayDeque<String>()
     private val secureRandom = java.security.SecureRandom()
 
@@ -404,7 +409,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun loadSavedSessions() {
         viewModelScope.launch(Dispatchers.IO) {
-            repository.ensureSettingsInitialized()
+            val initialSettings = repository.ensureSettingsInitialized()
+            if (initialSettings.autoIpOnOpenEnabled) {
+                FreeTunnelManager.loadGlobalPoolFromDiskIfEmpty(getApplication())
+                FreeTunnelManager.warmGlobalPoolAsync(getApplication())
+            }
             var allWithTabs = repository.getAllBrowsersWithTabs()
 
             if (allWithTabs.isEmpty()) {
@@ -552,24 +561,50 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             if (activeSession != null) {
                 syncSanitizerHeaderProfileImmediately(activeSession)
-                reconcileNetworkProxyRouting(silent = true)
-                if (willAutoOpenStartup || hasRestoredActiveTab) {
-                    withTimeoutOrNull(2200L) {
-                        if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
-                            val creds = if (activeSession.proxyHasCredentials) secureProxyStore.loadCredentials(activeSession.id) else null
-                            syncProxyTimezoneNow(
-                                activeSession.id,
-                                activeSession.proxyHost,
-                                activeSession.proxyPort,
-                                creds?.username.orEmpty(),
-                                creds?.password.orEmpty(),
-                                parseTunnelProtocol(activeSession.proxyProtocol),
-                                reloadIfGeoChanged = false
-                            )
-                        } else {
-                            syncDirectTimezoneNow(activeSession.id, reloadIfGeoChanged = false)
+                val shouldAutoIpBoot = initialSettings.autoIpOnOpenEnabled &&
+                    !(activeSession.proxyEnabled && activeSession.isProxyConfigured) &&
+                    ProxyManager.isSupported()
+                val autoIpBootConnected = if (shouldAutoIpBoot) {
+                    withTimeoutOrNull(4000L) {
+                        suspendConnectFastTunnel(activeSession.id, activeSession.name)
+                    } == true
+                } else {
+                    false
+                }
+                if (!autoIpBootConnected) {
+                    reconcileNetworkProxyRouting(silent = true)
+                    if (willAutoOpenStartup || hasRestoredActiveTab) {
+                        withTimeoutOrNull(2200L) {
+                            if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
+                                val creds = if (activeSession.proxyHasCredentials) secureProxyStore.loadCredentials(activeSession.id) else null
+                                syncProxyTimezoneNow(
+                                    activeSession.id,
+                                    activeSession.proxyHost,
+                                    activeSession.proxyPort,
+                                    creds?.username.orEmpty(),
+                                    creds?.password.orEmpty(),
+                                    parseTunnelProtocol(activeSession.proxyProtocol),
+                                    reloadIfGeoChanged = false
+                                )
+                            } else {
+                                syncDirectTimezoneNow(activeSession.id, reloadIfGeoChanged = false)
+                            }
                         }
+                    } else if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
+                        val creds = if (activeSession.proxyHasCredentials) secureProxyStore.loadCredentials(activeSession.id) else null
+                        syncProxyTimezoneAsync(
+                            activeSession.id,
+                            activeSession.proxyHost,
+                            activeSession.proxyPort,
+                            creds?.username.orEmpty(),
+                            creds?.password.orEmpty(),
+                            parseTunnelProtocol(activeSession.proxyProtocol)
+                        )
+                    } else {
+                        syncDirectTimezoneAsync(activeSession.id)
                     }
+                }
+                if (willAutoOpenStartup || hasRestoredActiveTab) {
                     val bootLoadId = System.nanoTime()
                     updateBrowserInState(activeSession.id) { cur ->
                         cur.copy(
@@ -582,18 +617,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             }
                         )
                     }
-                } else if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
-                    val creds = if (activeSession.proxyHasCredentials) secureProxyStore.loadCredentials(activeSession.id) else null
-                    syncProxyTimezoneAsync(
-                        activeSession.id,
-                        activeSession.proxyHost,
-                        activeSession.proxyPort,
-                        creds?.username.orEmpty(),
-                        creds?.password.orEmpty(),
-                        parseTunnelProtocol(activeSession.proxyProtocol)
-                    )
-                } else {
-                    syncDirectTimezoneAsync(activeSession.id)
                 }
             }
 
@@ -730,6 +753,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             TelegramAutomationBus.setAutoEnabled(getApplication(), false)
         }
 
+        manuallyDisconnectedBrowsers.remove(newBrowserId)
         routingJobsByBrowser[newBrowserId]?.cancel()
         routingJobsByBrowser[newBrowserId] = viewModelScope.launch(Dispatchers.IO) {
             val caTrusted = utlsEngineManager.isCaTrustedBySystem()
@@ -765,9 +789,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     title = "Home"
                 )
             )
-            reconcileNetworkProxyRouting(silent = true)
             repository.seedDefaultPinnedLinksIfEmpty(newBrowserId)
-            syncDirectTimezoneAsync(newBrowserId)
+            val autoIpEnabled = appSettings.value.autoIpOnOpenEnabled && ProxyManager.isSupported()
+            val connectedFast = if (autoIpEnabled) {
+                suspendConnectFastTunnel(newBrowserId, name)
+            } else {
+                false
+            }
+            if (!connectedFast) {
+                reconcileNetworkProxyRouting(silent = true)
+                syncDirectTimezoneAsync(newBrowserId)
+            }
         }
 
         val hwSummary = PrivacyFingerprintShield.summaryForSeed(initUa, initSeed, initLabel, initPhoneId)
@@ -780,7 +812,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun switchBrowser(browserId: String) {
         if (_activeBrowserId.value == browserId) return
         val target = _browserSessions.value.firstOrNull { it.id == browserId } ?: return
-        val needsSwitchGeoWait = webViewStore.getTimezoneForBrowser(browserId).isBlank() &&
+        val needsAutoIpOnSwitch = appSettings.value.autoIpOnOpenEnabled &&
+            (_tunnelStatesByBrowser.value[browserId] ?: TunnelState.Off) is TunnelState.Off &&
+            !(target.proxyEnabled && target.isProxyConfigured) &&
+            ProxyManager.isSupported() &&
+            !manuallyDisconnectedBrowsers.contains(browserId)
+        val needsSwitchGeoWait = (needsAutoIpOnSwitch || webViewStore.getTimezoneForBrowser(browserId).isBlank()) &&
             target.tabs.any { it.url.isNotBlank() && it.loadRequestId == 1L }
         if (needsSwitchGeoWait) {
             updateBrowserInState(browserId) { cur ->
@@ -805,11 +842,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         routingJobsByBrowser[browserId]?.cancel()
         routingJobsByBrowser[browserId] = viewModelScope.launch(Dispatchers.IO) {
             repository.setActiveBrowser(browserId)
-            reconcileNetworkProxyRouting(silent = true)
             repository.seedDefaultPinnedLinksIfEmpty(browserId)
+            val autoConnected = if (needsAutoIpOnSwitch) {
+                suspendConnectFastTunnel(browserId, target.name)
+            } else {
+                false
+            }
+            if (!autoConnected) {
+                reconcileNetworkProxyRouting(silent = true)
+            }
             val tState = _tunnelStatesByBrowser.value[browserId]
-            if (needsSwitchGeoWait && tState !is TunnelState.Connected) {
-                awaitOrRunGeoSyncForBrowser(target)
+            if (needsSwitchGeoWait) {
+                if (tState !is TunnelState.Connected) {
+                    awaitOrRunGeoSyncForBrowser(target)
+                }
                 val loadId = System.nanoTime()
                 updateBrowserInState(browserId) { cur ->
                     cur.copy(
@@ -861,6 +907,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         geoSyncJobs.remove(browserId)?.cancel()
         routingJobsByBrowser.remove(browserId)?.cancel()
+        manuallyDisconnectedBrowsers.remove(browserId)
         tunnelManagers.remove(browserId)?.stopTunnel()
         _tunnelStatesByBrowser.update { it - browserId }
         _proxyStatesByBrowser.update { it - browserId }
@@ -921,7 +968,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.updateActiveTabIndex(browser.id, newIndex)
             if (needsWait) {
                 if (needsRoutingWait) {
-                    withTimeoutOrNull(4500L) { activeRouting?.join() }
+                    withTimeoutOrNull(6000L) { activeRouting?.join() }
                 }
                 if (needsGeoWait) {
                     awaitOrRunGeoSyncForBrowser(browser)
@@ -973,7 +1020,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.updateActiveTabIndex(browserId, newIndex)
             if (needsWait) {
                 if (needsRoutingWait) {
-                    withTimeoutOrNull(4500L) { activeRouting?.join() }
+                    withTimeoutOrNull(6000L) { activeRouting?.join() }
                 }
                 if (needsGeoWait) {
                     awaitOrRunGeoSyncForBrowser(browser)
@@ -1071,7 +1118,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.updateTabUrlAndTitle(tab.id, normalized, title)
             if (needsWait) {
                 if (needsRoutingWait) {
-                    withTimeoutOrNull(4500L) { activeRouting?.join() }
+                    withTimeoutOrNull(6000L) { activeRouting?.join() }
                 }
                 if (needsGeoWait) {
                     awaitOrRunGeoSyncForBrowser(browser)
@@ -1136,7 +1183,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val activeRouting = routingJobsByBrowser[browser.id]
         if (activeRouting != null && activeRouting.isActive) {
             viewModelScope.launch {
-                withTimeoutOrNull(4500L) { activeRouting.join() }
+                withTimeoutOrNull(6000L) { activeRouting.join() }
                 if (tab.loadRequestId <= 0L) {
                     updateTabInState(browser.id, tab.id) {
                         if (it.url == tab.url && it.loadRequestId <= 0L) it.copy(loadRequestId = System.nanoTime()) else it
@@ -1895,15 +1942,103 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun toggleAutoIpOnOpen() {
+        val next = !appSettings.value.autoIpOnOpenEnabled
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setAutoIpOnOpen(next)
+        }
+        if (next) {
+            _events.tryEmit(BrowserActionEvent.Message("Auto IP ON — Fast fresh IP on browser open"))
+            FreeTunnelManager.loadGlobalPoolFromDiskIfEmpty(getApplication())
+            FreeTunnelManager.warmGlobalPoolAsync(getApplication(), getCustomTunnelPool())
+            val active = currentBrowser()
+            if (active != null &&
+                (_tunnelStatesByBrowser.value[active.id] ?: TunnelState.Off) is TunnelState.Off &&
+                !(active.proxyEnabled && active.isProxyConfigured) &&
+                ProxyManager.isSupported()
+            ) {
+                manuallyDisconnectedBrowsers.remove(active.id)
+                val targetId = active.id
+                val targetName = active.name
+                routingJobsByBrowser[targetId]?.cancel()
+                routingJobsByBrowser[targetId] = viewModelScope.launch(Dispatchers.IO) {
+                    val connected = suspendConnectFastTunnel(targetId, targetName)
+                    if (!connected) {
+                        reconcileNetworkProxyRouting(silent = true)
+                    }
+                }
+            }
+        } else {
+            _events.tryEmit(BrowserActionEvent.Message("Auto IP OFF"))
+        }
+    }
+
+    private suspend fun suspendConnectFastTunnel(browserId: String, browserName: String): Boolean {
+        if (!ProxyManager.isSupported()) return false
+        val existingState = _tunnelStatesByBrowser.value[browserId]
+        if (existingState is TunnelState.Connected) {
+            updateBrowserInState(browserId) { it.copy(freeIpEnabled = true) }
+            return true
+        }
+        val manager = tunnelManagerFor(browserId)
+        val result = manager.startTunnelFastSuspend()
+        if (result.isFailure) {
+            updateBrowserInState(browserId) { it.copy(freeIpEnabled = false) }
+            return false
+        }
+        val (localPort, node) = result.getOrThrow()
+        updateBrowserInState(browserId) { it.copy(freeIpEnabled = true, proxyEnabled = false) }
+        val nodeGeo = PrivacyFingerprintShield.IpGeoOverride(
+            countryCode = node.countryCode,
+            city = node.city,
+            latitude = node.lat,
+            longitude = node.lon
+        ).takeIf { it.isForeign }
+        applyNetworkGeoToBrowser(browserId, node.timezone, nodeGeo, reloadIfGeoChanged = false)
+        repository.setBrowserFreeIp(browserId, true)
+        repository.updateBrowserProxyEnabled(browserId, false)
+        localHeaderSanitizerProxy.closeSocketsForBrowser(browserId)
+
+        if (_activeBrowserId.value == browserId) {
+            setBrowserProxyState(browserId, ProxyState.Applying(browserId))
+            val routingApplied = CompletableDeferred<Boolean>()
+            reconcileNetworkProxyRouting(
+                silent = true,
+                forceRestartUtls = true,
+                onApplied = { routingApplied.complete(true) },
+                onError = { routingApplied.complete(false) }
+            )
+            val appliedOk = withTimeoutOrNull(950L) { routingApplied.await() } ?: true
+            if (!appliedOk) {
+                manager.stopTunnel()
+                updateBrowserInState(browserId) { it.copy(freeIpEnabled = false) }
+                repository.setBrowserFreeIp(browserId, false)
+                return false
+            }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            verifyTunnelExitGeoAsync(browserId, localPort, node.timezone, node.countryCode)
+        }
+        val countryPrefix = node.countryDisplay.takeIf { it.isNotBlank() }?.let { "$it • " }.orEmpty()
+        val tzTag = node.timezone.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+        _events.tryEmit(
+            BrowserActionEvent.Message("$browserName IP: ${countryPrefix}${node.displayHostPort} (${node.latencyMs}ms)$tzTag")
+        )
+        return true
+    }
+
     fun toggleTunnel() {
         val browser = currentBrowser() ?: return
         val browserId = browser.id
         val manager = tunnelManagerFor(browserId)
         val current = _tunnelStatesByBrowser.value[browserId] ?: TunnelState.Off
         if (current is TunnelState.Connected || current is TunnelState.Connecting) {
+            manuallyDisconnectedBrowsers.add(browserId)
             disconnectTunnelForBrowser(browserId)
             return
         }
+        manuallyDisconnectedBrowsers.remove(browserId)
         if (!ProxyManager.isSupported()) {
             _events.tryEmit(BrowserActionEvent.Message("Tunnel proxy routing not supported on this WebView", isError = true))
             return
@@ -1965,6 +2100,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun rotateTunnelIp() {
         val browser = currentBrowser() ?: return
         val browserId = browser.id
+        manuallyDisconnectedBrowsers.remove(browserId)
         val manager = tunnelManagerFor(browserId)
         manager.rotateIp(
             onRotated = { node, changeCount ->

@@ -44,4 +44,7 @@ interface AppSettingsDao {
 
     @Query("UPDATE app_settings SET cameraPermissionEnabled = :enabled WHERE id = 1")
     suspend fun updateCameraPermissionEnabled(enabled: Boolean)
+
+    @Query("UPDATE app_settings SET autoIpOnOpenEnabled = :enabled WHERE id = 1")
+    suspend fun updateAutoIpOnOpen(enabled: Boolean)
 }

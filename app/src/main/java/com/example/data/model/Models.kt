@@ -193,7 +193,8 @@ data class AppSettings(
     val saveSeparator: String = "|",
     val privacyShieldEnabled: Boolean = true,
     val autoSignupEnabled: Boolean = false,
-    val cameraPermissionEnabled: Boolean = false
+    val cameraPermissionEnabled: Boolean = false,
+    val autoIpOnOpenEnabled: Boolean = false
 ) {
     val isProxyConfigured: Boolean
         get() = proxyHost.isNotBlank() && proxyPort in 1..65535

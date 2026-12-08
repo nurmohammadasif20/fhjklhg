@@ -85,6 +85,10 @@ fun HomeQuickLaunchGrid(
     onToggleTunnel: () -> Unit,
     onRotateTunnelIp: () -> Unit,
     onShowTunnelDialog: () -> Unit,
+    autoIpOnOpenEnabled: Boolean = false,
+    tunnelPoolSize: Int = 0,
+    isWarmingPool: Boolean = false,
+    onToggleAutoIpOnOpen: () -> Unit = {},
     cameraEnabled: Boolean = false,
     onToggleCamera: () -> Unit = {},
     onOpenCameraSettings: () -> Unit = {},
@@ -343,6 +347,88 @@ fun HomeQuickLaunchGrid(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Auto IP on Browser Open (<1s pre-warmed fast IP switch)
+                    val autoIpBorder = if (autoIpOnOpenEnabled) {
+                        BlastEmeraldBright.copy(alpha = 0.75f)
+                    } else {
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (autoIpOnOpenEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                        border = BorderStroke(1.dp, autoIpBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .combinedClickable(
+                                onClick = onToggleAutoIpOnOpen,
+                                onLongClick = onShowTunnelDialog
+                            )
+                            .testTag("home_auto_ip_card")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = if (autoIpOnOpenEnabled) "Auto IP ON" else "Auto IP OFF",
+                                tint = if (autoIpOnOpenEnabled) BlastEmeraldBright else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (autoIpOnOpenEnabled) "Auto IP ON (Fast Open)" else "Auto IP on Open",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
+                                )
+                                val autoIpSubtitle = when {
+                                    autoIpOnOpenEnabled && tunnelPoolSize > 0 ->
+                                        "Fresh IP connects <1s • $tunnelPoolSize fast IPs ready"
+                                    autoIpOnOpenEnabled && isWarmingPool ->
+                                        "Warming fast IP pool in background..."
+                                    autoIpOnOpenEnabled ->
+                                        "Auto-connects new IP when opening a browser"
+                                    else ->
+                                        "Tap to auto-connect new IP on every browser open"
+                                }
+                                Text(
+                                    text = autoIpSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (autoIpOnOpenEnabled && isWarmingPool && tunnelPoolSize == 0) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .padding(end = 8.dp)
+                                        .size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            }
+                            Switch(
+                                checked = autoIpOnOpenEnabled,
+                                onCheckedChange = { onToggleAutoIpOnOpen() },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = BlastEmerald
+                                ),
+                                modifier = Modifier.testTag("home_auto_ip_switch")
+                            )
                         }
                     }
 

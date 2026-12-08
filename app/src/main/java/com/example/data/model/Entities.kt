@@ -112,7 +112,8 @@ data class AppSettingsEntity(
     val saveSeparator: String = "|",
     val privacyShieldEnabled: Boolean = true,
     val autoSignupEnabled: Boolean = false,
-    val cameraPermissionEnabled: Boolean = false
+    val cameraPermissionEnabled: Boolean = false,
+    val autoIpOnOpenEnabled: Boolean = false
 )
 
 @Entity(

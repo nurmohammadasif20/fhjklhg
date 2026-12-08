@@ -3,12 +3,14 @@ package com.example.browser
 import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -29,6 +32,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -151,9 +155,17 @@ class FreeTunnelManager(
         if (scopeKey.isBlank() || scopeKey == "global") KEY_CUSTOM_POOL else "${KEY_CUSTOM_POOL}_$scopeKey"
 
     private fun getRecentUsedHosts(): LinkedHashSet<String> {
+        val merged = LinkedHashSet<String>()
+        val globalRaw = prefs.getString(KEY_GLOBAL_USED_HOSTS, "").orEmpty()
+        if (globalRaw.isNotBlank()) {
+            globalRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { merged.add(it) }
+        }
         val raw = prefs.getString(usedHostsPrefKey(), "").orEmpty()
-        if (raw.isBlank()) return LinkedHashSet()
-        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toCollection(LinkedHashSet())
+        if (raw.isNotBlank()) {
+            raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { merged.add(it) }
+        }
+        merged.addAll(globalClaimedHosts)
+        return merged
     }
 
     private fun getRecentUsedSubnets(): LinkedHashSet<String> {
@@ -164,17 +176,30 @@ class FreeTunnelManager(
 
     private fun recordUsedHost(host: String) {
         if (host.isBlank()) return
-        val set = getRecentUsedHosts()
+        globalClaimedHosts.add(host)
+        val raw = prefs.getString(usedHostsPrefKey(), "").orEmpty()
+        val set = if (raw.isBlank()) LinkedHashSet() else raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toCollection(LinkedHashSet())
         set.remove(host)
         set.add(host)
         val trimmed = if (set.size > 250) set.drop(set.size - 250) else set.toList()
-        prefs.edit().putString(usedHostsPrefKey(), trimmed.joinToString(",")).apply()
+
+        val gRaw = prefs.getString(KEY_GLOBAL_USED_HOSTS, "").orEmpty()
+        val gSet = if (gRaw.isBlank()) LinkedHashSet() else gRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toCollection(LinkedHashSet())
+        gSet.remove(host)
+        gSet.add(host)
+        val gTrimmed = if (gSet.size > 350) gSet.drop(gSet.size - 350) else gSet.toList()
+
+        prefs.edit()
+            .putString(usedHostsPrefKey(), trimmed.joinToString(","))
+            .putString(KEY_GLOBAL_USED_HOSTS, gTrimmed.joinToString(","))
+            .apply()
     }
 
     fun markCurrentNodeFlagged() {
         val node = activeNodeRef.get() ?: return
         if (node.host.isNotBlank()) {
             flaggedHosts.add(node.host)
+            globalFlaggedHosts.add(node.host)
         }
     }
 
@@ -182,9 +207,83 @@ class FreeTunnelManager(
         prefs.getString(customPoolPrefKey(), null) ?: prefs.getString(KEY_CUSTOM_POOL, "").orEmpty()
 
     fun saveCustomPoolText(rawText: String) {
-        prefs.edit().putString(customPoolPrefKey(), rawText.trim()).apply()
+        val trimmedText = rawText.trim()
+        prefs.edit()
+            .putString(customPoolPrefKey(), trimmedText)
+            .putString(KEY_CUSTOM_POOL, trimmedText)
+            .apply()
         synchronized(poolLock) {
             verifiedPool.clear()
+        }
+        clearGlobalPoolCache(appContext)
+        warmGlobalPoolAsync(appContext, trimmedText)
+    }
+
+    suspend fun startTunnelFastSuspend(): Result<Pair<Int, TunnelNode>> {
+        val current = _tunnelState.value
+        if (current is TunnelState.Connected) {
+            return Result.success(current.localHttpPort to current.activeNode)
+        }
+        connectJob?.cancel()
+        return try {
+            val port = ensureLocalServerRunning()
+            loadGlobalPoolFromDiskIfEmpty(appContext)
+
+            val customNodes = parseNodeList(getCustomPoolText())
+            var chosen: TunnelNode? = null
+
+            // Fast Path A: Race top pre-verified nodes from shared global pool (or custom pool) in < 1s
+            if (customNodes.isNotEmpty()) {
+                val candidates = pickBestCandidates(customNodes, maxCount = 6, allowFallback = true)
+                chosen = raceFirstAliveTunnelNode(candidates, connectTimeoutMs = 650, readTimeoutMs = 700, maxRaceMs = 820L)
+            } else {
+                val batch1 = claimGlobalPoolBatch(maxCount = 6)
+                if (batch1.isNotEmpty()) {
+                    chosen = raceFirstAliveTunnelNode(batch1, connectTimeoutMs = 680, readTimeoutMs = 720, maxRaceMs = 820L)
+                }
+                if (chosen == null) {
+                    val batch2 = claimGlobalPoolBatch(maxCount = 6)
+                    if (batch2.isNotEmpty()) {
+                        chosen = raceFirstAliveTunnelNode(batch2, connectTimeoutMs = 800, readTimeoutMs = 850, maxRaceMs = 950L)
+                    }
+                }
+            }
+
+            // Fast Path B: Streaming cold race (returns very first working IP immediately without waiting for 14 nodes)
+            if (chosen == null) {
+                _tunnelState.value = TunnelState.Connecting(35, "Fast-connecting fresh IP...")
+                chosen = coldRaceFirstLiveNode(customNodes)
+            }
+
+            val selected = chosen
+                ?: return Result.failure(IllegalStateException("No live IP available right now. Check internet or add custom proxies."))
+
+            recordUsedHost(selected.host)
+            removeHostFromGlobalPool(appContext, selected.host)
+            synchronized(poolLock) {
+                verifiedPool.removeAll { it.host == selected.host }
+                verifiedPool.add(0, selected)
+            }
+            activeNodeRef.set(selected)
+            val count = ipChangeCounter.incrementAndGet()
+            val poolCount = synchronized(globalPoolLock) { globalVerifiedPool.size }.coerceAtLeast(1)
+            _tunnelState.value = TunnelState.Connected(
+                localHttpPort = port,
+                activeNode = selected,
+                ipChangeCount = count,
+                poolSize = poolCount
+            )
+            // Replenish global pool asynchronously so the next browser open is instant (<1s)
+            if (synchronized(globalPoolLock) { globalVerifiedPool.size } < 12) {
+                warmGlobalPoolAsync(appContext, getCustomPoolText())
+            }
+            Result.success(port to selected)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = t.message ?: "Tunnel failed to start"
+            stopTunnelInternal(markError = msg)
+            Result.failure(IllegalStateException(msg, t))
         }
     }
 
@@ -204,8 +303,42 @@ class FreeTunnelManager(
             try {
                 _tunnelState.value = TunnelState.Connecting(10, "Preparing local tunnel...")
                 val port = ensureLocalServerRunning()
+                loadGlobalPoolFromDiskIfEmpty(appContext)
 
                 val customNodes = parseNodeList(getCustomPoolText())
+                if (customNodes.isEmpty()) {
+                    val fastBatch = claimGlobalPoolBatch(maxCount = 6)
+                    if (fastBatch.isNotEmpty()) {
+                        _tunnelState.value = TunnelState.Connecting(75, "Connecting fast IP...")
+                        val fastWinner = raceFirstAliveTunnelNode(fastBatch, connectTimeoutMs = 700, readTimeoutMs = 750, maxRaceMs = 850L)
+                        if (fastWinner != null) {
+                            recordUsedHost(fastWinner.host)
+                            removeHostFromGlobalPool(appContext, fastWinner.host)
+                            synchronized(poolLock) {
+                                verifiedPool.clear()
+                                verifiedPool.add(fastWinner)
+                                synchronized(globalPoolLock) {
+                                    verifiedPool.addAll(globalVerifiedPool.take(12))
+                                }
+                            }
+                            activeNodeRef.set(fastWinner)
+                            val count = ipChangeCounter.incrementAndGet()
+                            val poolCount = synchronized(globalPoolLock) { globalVerifiedPool.size }.coerceAtLeast(1)
+                            _tunnelState.value = TunnelState.Connected(
+                                localHttpPort = port,
+                                activeNode = fastWinner,
+                                ipChangeCount = count,
+                                poolSize = poolCount
+                            )
+                            if (synchronized(globalPoolLock) { globalVerifiedPool.size } < 12) {
+                                warmGlobalPoolAsync(appContext, getCustomPoolText())
+                            }
+                            onConnected(port, fastWinner)
+                            return@launch
+                        }
+                    }
+                }
+
                 val verified = if (customNodes.isNotEmpty()) {
                     _tunnelState.value = TunnelState.Connecting(35, "Testing custom nodes...")
                     probeNodes(customNodes, maxResults = 15) { tested, total ->
@@ -218,7 +351,7 @@ class FreeTunnelManager(
                     if (fetched.isEmpty()) {
                         throw IllegalStateException("Couldn't fetch IP list. Check internet or add custom proxies.")
                     }
-                    _tunnelState.value = TunnelState.Connecting(40, "Verifying Instagram-ready IPs...")
+                    _tunnelState.value = TunnelState.Connecting(40, "Verifying live IPs...")
                     probeNodes(fetched.take(55), maxResults = 14) { tested, total ->
                         val pct = 40 + ((tested.toFloat() / total.coerceAtLeast(1)) * 48).toInt()
                         _tunnelState.value = TunnelState.Connecting(pct.coerceIn(40, 90), "Checking live IPs ($tested/$total)...")
@@ -226,13 +359,14 @@ class FreeTunnelManager(
                 }
 
                 if (verified.isEmpty()) {
-                    throw IllegalStateException("No live Instagram-reachable IP found right now. Try again or add custom proxies.")
+                    throw IllegalStateException("No live IP found right now. Try again or add custom proxies.")
                 }
 
                 _tunnelState.value = TunnelState.Connecting(93, "Selecting cleanest IP & timezone...")
                 val rankedPool = rankAndEnrichNodes(verified)
                 val first = rankedPool.first()
                 recordUsedHost(first.host)
+                addNodesToGlobalPool(appContext, rankedPool.drop(1))
                 synchronized(poolLock) {
                     verifiedPool.clear()
                     verifiedPool.addAll(rankedPool)
@@ -275,6 +409,7 @@ class FreeTunnelManager(
                 val sn = subnet24(it.host)
                 it.host != currentNode?.host &&
                     !flaggedHosts.contains(it.host) &&
+                    !globalFlaggedHosts.contains(it.host) &&
                     !recentUsed.contains(it.host) &&
                     (sn.isEmpty() || (sn != currentSubnet && !recentSubnets.contains(sn))) &&
                     !it.isHostingOrProxy &&
@@ -283,19 +418,22 @@ class FreeTunnelManager(
                 val sn = subnet24(it.host)
                 it.host != currentNode?.host &&
                     !flaggedHosts.contains(it.host) &&
+                    !globalFlaggedHosts.contains(it.host) &&
                     !recentUsed.contains(it.host) &&
                     (sn.isEmpty() || sn != currentSubnet)
             } ?: verifiedPool.firstOrNull {
                 it.host != currentNode?.host &&
                     !flaggedHosts.contains(it.host) &&
+                    !globalFlaggedHosts.contains(it.host) &&
                     !recentUsed.contains(it.host)
             }
-        }
+        } ?: claimGlobalPoolBatch(maxCount = 1, excludeHost = currentNode?.host).firstOrNull()
 
         if (nextFromPool != null) {
             scope.launch {
                 val enriched = enrichNodeGeo(nextFromPool)
                 recordUsedHost(enriched.host)
+                removeHostFromGlobalPool(appContext, enriched.host)
                 synchronized(poolLock) {
                     val idx = verifiedPool.indexOfFirst { it.uniqueKey == enriched.uniqueKey }
                     if (idx >= 0) verifiedPool[idx] = enriched
@@ -303,13 +441,18 @@ class FreeTunnelManager(
                 activeNodeRef.set(enriched)
                 closeActiveConnections()
                 val count = ipChangeCounter.incrementAndGet()
-                val poolCount = synchronized(poolLock) { verifiedPool.size }
+                val poolCount = synchronized(poolLock) { verifiedPool.size }.coerceAtLeast(
+                    synchronized(globalPoolLock) { globalVerifiedPool.size }
+                )
                 _tunnelState.value = TunnelState.Connected(
                     localHttpPort = current.localHttpPort,
                     activeNode = enriched,
                     ipChangeCount = count,
                     poolSize = poolCount
                 )
+                if (synchronized(globalPoolLock) { globalVerifiedPool.size } < 10) {
+                    warmGlobalPoolAsync(appContext, getCustomPoolText())
+                }
                 onRotated(enriched, count)
             }
             return
@@ -551,11 +694,17 @@ class FreeTunnelManager(
         }
     }
 
-    private fun openTunnelThroughNode(node: TunnelNode, destHost: String, destPort: Int): Socket? {
+    private fun openTunnelThroughNode(
+        node: TunnelNode,
+        destHost: String,
+        destPort: Int,
+        connectTimeoutMs: Int = 3500,
+        readTimeoutMs: Int = 30_000
+    ): Socket? {
         return if (node.protocol == TunnelProtocol.SOCKS5) {
-            openSocks5Connection(node, destHost, destPort)
+            openSocks5Connection(node, destHost, destPort, connectTimeoutMs, readTimeoutMs)
         } else {
-            openHttpConnectTunnel(node, destHost, destPort)
+            openHttpConnectTunnel(node, destHost, destPort, connectTimeoutMs, readTimeoutMs)
         }
     }
 
@@ -807,17 +956,224 @@ class FreeTunnelManager(
 
     private fun looksLikeDatacenterIsp(isp: String): Boolean = isDatacenterIspOrOrg(isp)
 
-    private fun testInstagramTlsThroughNode(node: TunnelNode): Long? {
+    private fun pickBestCandidates(
+        source: List<TunnelNode>,
+        maxCount: Int,
+        allowFallback: Boolean = false
+    ): List<TunnelNode> {
+        if (source.isEmpty()) return emptyList()
+        val recentUsed = getRecentUsedHosts()
+        val recentSubnets = getRecentUsedSubnets()
+        val distinct = source
+            .filter { !flaggedHosts.contains(it.host) && !globalFlaggedHosts.contains(it.host) }
+            .distinctBy { it.host }
+        val sorted = distinct.sortedWith(
+            compareBy<TunnelNode>(
+                { if (recentUsed.contains(it.host)) 1 else 0 },
+                {
+                    val sn = subnet24(it.host)
+                    if (sn.isNotEmpty() && recentSubnets.contains(sn)) 1 else 0
+                },
+                { if (it.isHostingOrProxy || looksLikeDatacenterIsp(it.isp)) 1 else 0 },
+                { it.latencyMs }
+            )
+        )
+        val unusedOnly = sorted.filter { !recentUsed.contains(it.host) }
+        return if (unusedOnly.isNotEmpty() || !allowFallback) {
+            unusedOnly.take(maxCount)
+        } else {
+            sorted.take(maxCount)
+        }
+    }
+
+    private fun claimGlobalPoolBatch(maxCount: Int, excludeHost: String? = null): List<TunnelNode> {
+        val recentUsed = getRecentUsedHosts()
+        val recentSubnets = getRecentUsedSubnets()
+        val claimed = ArrayList<TunnelNode>(maxCount)
+        synchronized(globalPoolLock) {
+            val eligible = globalVerifiedPool.filter {
+                it.host != excludeHost &&
+                    !flaggedHosts.contains(it.host) &&
+                    !globalFlaggedHosts.contains(it.host) &&
+                    !recentUsed.contains(it.host)
+            }
+            val prioritized = eligible.sortedWith(
+                compareBy<TunnelNode>(
+                    {
+                        val sn = subnet24(it.host)
+                        if (sn.isNotEmpty() && recentSubnets.contains(sn)) 1 else 0
+                    },
+                    { if (it.isHostingOrProxy || looksLikeDatacenterIsp(it.isp)) 1 else 0 },
+                    { it.latencyMs }
+                )
+            )
+            prioritized.take(maxCount).forEach { node ->
+                claimed.add(node)
+                globalVerifiedPool.removeAll { it.host == node.host }
+            }
+            _globalPoolSize.value = globalVerifiedPool.size
+        }
+        return claimed
+    }
+
+    private suspend fun raceFirstAliveTunnelNode(
+        candidates: List<TunnelNode>,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        maxRaceMs: Long
+    ): TunnelNode? = withContext(Dispatchers.IO) {
+        if (candidates.isEmpty()) return@withContext null
+        val winner = CompletableDeferred<TunnelNode?>()
+        val failedHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+        val raceJob = scope.launch(Dispatchers.IO) {
+            try {
+                coroutineScope {
+                    candidates.map { node ->
+                        async {
+                            val start = System.currentTimeMillis()
+                            val sock = openTunnelThroughNode(
+                                node = node,
+                                destHost = "www.instagram.com",
+                                destPort = 443,
+                                connectTimeoutMs = connectTimeoutMs,
+                                readTimeoutMs = readTimeoutMs
+                            )
+                            if (sock != null) {
+                                runCatching { sock.close() }
+                                val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                                winner.complete(node.copy(latencyMs = rtt))
+                            } else {
+                                failedHosts.add(node.host)
+                            }
+                        }
+                    }.awaitAll()
+                    winner.complete(null)
+                }
+            } catch (_: CancellationException) {
+                winner.complete(null)
+            } catch (_: Throwable) {
+                winner.complete(null)
+            }
+        }
+        val result = withTimeoutOrNull(maxRaceMs) { winner.await() }
+        raceJob.cancel()
+        // Return un-failed, un-chosen nodes back to global pool so they aren't wasted
+        if (result != null) {
+            val returnNodes = candidates.filter { it.host != result.host && it.host !in failedHosts }
+            if (returnNodes.isNotEmpty()) {
+                addNodesToGlobalPool(appContext, returnNodes)
+            }
+        } else {
+            val returnNodes = candidates.filter { it.host !in failedHosts }
+            if (returnNodes.isNotEmpty()) {
+                addNodesToGlobalPool(appContext, returnNodes)
+            }
+        }
+        result
+    }
+
+    private suspend fun coldRaceFirstLiveNode(customNodes: List<TunnelNode>): TunnelNode? = withContext(Dispatchers.IO) {
+        val recentUsed = getRecentUsedHosts()
+        val winner = CompletableDeferred<TunnelNode?>()
+        val raceJob = launch {
+            try {
+                if (customNodes.isNotEmpty()) {
+                    val candidates = pickBestCandidates(customNodes, maxCount = 40, allowFallback = true)
+                    val semaphore = Semaphore(20)
+                    coroutineScope {
+                        candidates.map { node ->
+                            async {
+                                if (winner.isCompleted) return@async
+                                semaphore.withPermit {
+                                    if (winner.isCompleted) return@withPermit
+                                    val latency = testInstagramTlsThroughNodeFast(node, 1100, 1250)
+                                    if (latency != null) {
+                                        winner.complete(node.copy(latencyMs = latency))
+                                    }
+                                }
+                            }
+                        }.awaitAll()
+                        winner.complete(null)
+                    }
+                } else {
+                    val channel = Channel<TunnelNode>(Channel.UNLIMITED)
+                    val seenHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+                    coroutineScope {
+                        launch {
+                            try {
+                                coroutineScope {
+                                    PUBLIC_FEEDS.map { (feedUrl, defaultProto) ->
+                                        async {
+                                            runCatching {
+                                                val conn = (URL(feedUrl).openConnection() as HttpURLConnection).apply {
+                                                    connectTimeout = 2600
+                                                    readTimeout = 2600
+                                                    requestMethod = "GET"
+                                                    setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+                                                    setRequestProperty("Accept", "text/plain,*/*")
+                                                }
+                                                conn.inputStream.bufferedReader().use { reader ->
+                                                    parseNodeList(reader.readText(), defaultProto).take(60)
+                                                }
+                                            }.getOrDefault(emptyList()).forEach { node ->
+                                                if (!flaggedHosts.contains(node.host) &&
+                                                    !globalFlaggedHosts.contains(node.host) &&
+                                                    !recentUsed.contains(node.host) &&
+                                                    seenHosts.add(node.host)
+                                                ) {
+                                                    channel.trySend(node)
+                                                }
+                                            }
+                                        }
+                                    }.awaitAll()
+                                }
+                            } finally {
+                                channel.close()
+                            }
+                        }
+
+                        val workers = List(22) {
+                            async {
+                                for (node in channel) {
+                                    if (winner.isCompleted) break
+                                    val latency = testInstagramTlsThroughNodeFast(node, 1050, 1200)
+                                    if (latency != null) {
+                                        winner.complete(node.copy(latencyMs = latency))
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        workers.awaitAll()
+                        winner.complete(null)
+                    }
+                }
+            } catch (_: CancellationException) {
+                winner.complete(null)
+            } catch (_: Throwable) {
+                winner.complete(null)
+            }
+        }
+        val first = withTimeoutOrNull(7500L) { winner.await() }
+        raceJob.cancel()
+        first
+    }
+
+    private fun testInstagramTlsThroughNodeFast(
+        node: TunnelNode,
+        connectTimeoutMs: Int,
+        soTimeoutMs: Int
+    ): Long? {
         val start = System.currentTimeMillis()
         val tunnelSock = when (node.protocol) {
-            TunnelProtocol.SOCKS5 -> openSocks5Connection(node, "www.instagram.com", 443, 2600, 3000)
-            TunnelProtocol.HTTP, TunnelProtocol.HTTPS -> openHttpConnectTunnel(node, "www.instagram.com", 443, 2600, 3000)
+            TunnelProtocol.SOCKS5 -> openSocks5Connection(node, "www.instagram.com", 443, connectTimeoutMs, soTimeoutMs)
+            TunnelProtocol.HTTP, TunnelProtocol.HTTPS -> openHttpConnectTunnel(node, "www.instagram.com", 443, connectTimeoutMs, soTimeoutMs)
         } ?: return null
 
         return try {
             val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
             val ssl = sslFactory.createSocket(tunnelSock, "www.instagram.com", 443, true) as SSLSocket
-            ssl.soTimeout = 3000
+            ssl.soTimeout = soTimeoutMs
             ssl.startHandshake()
             ssl.close()
             (System.currentTimeMillis() - start).coerceAtLeast(1L)
@@ -826,6 +1182,9 @@ class FreeTunnelManager(
             null
         }
     }
+
+    private fun testInstagramTlsThroughNode(node: TunnelNode): Long? =
+        testInstagramTlsThroughNodeFast(node, 2600, 3000)
 
     suspend fun resolveDirectGeo(): GeoMeta? = withContext(Dispatchers.IO) {
         resolveGeoWhois("https://ipwho.is/")
@@ -1248,6 +1607,247 @@ class FreeTunnelManager(
         private const val PREFS_NAME = "blast_free_tunnel_prefs"
         private const val KEY_CUSTOM_POOL = "custom_proxy_pool"
         private const val KEY_USED_HOSTS = "recent_used_hosts"
+        private const val KEY_GLOBAL_USED_HOSTS = "global_recent_used_hosts"
+        private const val KEY_VERIFIED_POOL_CACHE = "global_verified_pool_cache_v1"
+        private const val POOL_CACHE_TTL_MS = 25L * 60L * 1000L
+
+        private val PUBLIC_FEEDS = listOf(
+            "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3500&country=all&ssl=yes&anonymity=elite" to TunnelProtocol.HTTP,
+            "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=3500&country=all" to TunnelProtocol.SOCKS5,
+            "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt" to TunnelProtocol.SOCKS5,
+            "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt" to TunnelProtocol.HTTP,
+            "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" to TunnelProtocol.SOCKS5,
+            "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt" to TunnelProtocol.HTTP,
+            "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" to TunnelProtocol.SOCKS5
+        )
+
+        private val globalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val globalPoolLock = Any()
+        private val globalVerifiedPool = ArrayList<TunnelNode>()
+        private val globalClaimedHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+        private val globalFlaggedHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+        private val _globalPoolSize = MutableStateFlow(0)
+        val globalPoolSize: StateFlow<Int> = _globalPoolSize.asStateFlow()
+        private val _isWarmingPool = MutableStateFlow(false)
+        val isWarmingPool: StateFlow<Boolean> = _isWarmingPool.asStateFlow()
+        @Volatile private var globalWarmJob: Job? = null
+        @Volatile private var diskCacheLoaded = false
+
+        fun loadGlobalPoolFromDiskIfEmpty(context: Context) {
+            synchronized(globalPoolLock) {
+                if (diskCacheLoaded && globalVerifiedPool.isNotEmpty()) return
+                diskCacheLoaded = true
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val rawJson = prefs.getString(KEY_VERIFIED_POOL_CACHE, "").orEmpty()
+                if (rawJson.isBlank()) return
+                val usedRaw = prefs.getString(KEY_GLOBAL_USED_HOSTS, "").orEmpty()
+                val usedSet = if (usedRaw.isBlank()) emptySet() else usedRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                runCatching {
+                    val root = JSONObject(rawJson)
+                    val savedAt = root.optLong("savedAtMs", 0L)
+                    if (System.currentTimeMillis() - savedAt > POOL_CACHE_TTL_MS) return@runCatching
+                    val arr = root.optJSONArray("nodes") ?: return@runCatching
+                    val restored = ArrayList<TunnelNode>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val host = obj.optString("host").trim()
+                        val port = obj.optInt("port", 0)
+                        if (host.isBlank() || port !in 1..65535) continue
+                        if (host in usedSet || host in globalClaimedHosts || host in globalFlaggedHosts) continue
+                        val proto = TunnelProtocol.entries.firstOrNull { it.name == obj.optString("protocol") } ?: TunnelProtocol.HTTP
+                        restored.add(
+                            TunnelNode(
+                                host = host,
+                                port = port,
+                                protocol = proto,
+                                username = obj.optString("username"),
+                                password = obj.optString("password"),
+                                latencyMs = obj.optLong("latencyMs", 250L),
+                                country = obj.optString("country"),
+                                countryCode = obj.optString("countryCode"),
+                                city = obj.optString("city"),
+                                lat = obj.optDouble("lat", Double.NaN).takeIf { !it.isNaN() },
+                                lon = obj.optDouble("lon", Double.NaN).takeIf { !it.isNaN() },
+                                timezone = obj.optString("timezone"),
+                                isp = obj.optString("isp"),
+                                isHostingOrProxy = obj.optBoolean("isHostingOrProxy", false)
+                            )
+                        )
+                    }
+                    if (restored.isNotEmpty()) {
+                        val existingHosts = globalVerifiedPool.map { it.host }.toHashSet()
+                        restored.forEach { if (existingHosts.add(it.host)) globalVerifiedPool.add(it) }
+                        _globalPoolSize.value = globalVerifiedPool.size
+                    }
+                }
+            }
+        }
+
+        private fun saveGlobalPoolToDisk(context: Context) {
+            val snapshot = synchronized(globalPoolLock) { globalVerifiedPool.take(35) }
+            runCatching {
+                val arr = JSONArray()
+                snapshot.forEach { n ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("host", n.host)
+                            put("port", n.port)
+                            put("protocol", n.protocol.name)
+                            if (n.username.isNotBlank()) put("username", n.username)
+                            if (n.password.isNotBlank()) put("password", n.password)
+                            put("latencyMs", n.latencyMs)
+                            if (n.country.isNotBlank()) put("country", n.country)
+                            if (n.countryCode.isNotBlank()) put("countryCode", n.countryCode)
+                            if (n.city.isNotBlank()) put("city", n.city)
+                            if (n.lat != null) put("lat", n.lat)
+                            if (n.lon != null) put("lon", n.lon)
+                            if (n.timezone.isNotBlank()) put("timezone", n.timezone)
+                            if (n.isp.isNotBlank()) put("isp", n.isp)
+                            put("isHostingOrProxy", n.isHostingOrProxy)
+                        }
+                    )
+                }
+                val root = JSONObject().apply {
+                    put("savedAtMs", System.currentTimeMillis())
+                    put("nodes", arr)
+                }
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_VERIFIED_POOL_CACHE, root.toString())
+                    .apply()
+            }
+        }
+
+        private fun addNodesToGlobalPool(context: Context, nodes: List<TunnelNode>) {
+            if (nodes.isEmpty()) return
+            synchronized(globalPoolLock) {
+                val existingHosts = globalVerifiedPool.map { it.host }.toHashSet()
+                nodes.forEach { n ->
+                    if (!globalClaimedHosts.contains(n.host) &&
+                        !globalFlaggedHosts.contains(n.host) &&
+                        existingHosts.add(n.host)
+                    ) {
+                        globalVerifiedPool.add(n)
+                    }
+                }
+                if (globalVerifiedPool.size > 40) {
+                    val trimmed = globalVerifiedPool.sortedBy { it.latencyMs }.take(40)
+                    globalVerifiedPool.clear()
+                    globalVerifiedPool.addAll(trimmed)
+                }
+                _globalPoolSize.value = globalVerifiedPool.size
+            }
+            saveGlobalPoolToDisk(context)
+        }
+
+        private fun removeHostFromGlobalPool(context: Context, host: String) {
+            synchronized(globalPoolLock) {
+                globalVerifiedPool.removeAll { it.host == host }
+                _globalPoolSize.value = globalVerifiedPool.size
+            }
+            saveGlobalPoolToDisk(context)
+        }
+
+        private fun clearGlobalPoolCache(context: Context) {
+            synchronized(globalPoolLock) {
+                globalVerifiedPool.clear()
+                _globalPoolSize.value = 0
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_VERIFIED_POOL_CACHE)
+                .apply()
+        }
+
+        fun warmGlobalPoolAsync(context: Context, customPoolText: String = "") {
+            val appCtx = context.applicationContext
+            loadGlobalPoolFromDiskIfEmpty(appCtx)
+            val currentSize = synchronized(globalPoolLock) { globalVerifiedPool.size }
+            if (currentSize >= 18) return
+            if (globalWarmJob?.isActive == true) return
+
+            globalWarmJob = globalScope.launch {
+                _isWarmingPool.value = true
+                try {
+                    val helper = FreeTunnelManager(appCtx, "global")
+                    val effectiveCustom = customPoolText.ifBlank {
+                        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .getString(KEY_CUSTOM_POOL, "").orEmpty()
+                    }
+                    val customNodes = parseNodeList(effectiveCustom)
+                    val used = helper.getRecentUsedHosts()
+
+                    if (customNodes.isNotEmpty()) {
+                        val candidates = customNodes
+                            .filter { !globalFlaggedHosts.contains(it.host) && !used.contains(it.host) }
+                            .ifEmpty { customNodes }
+                            .take(45)
+                        val verified = helper.probeNodes(candidates, maxResults = 20) { _, _ -> }
+                        if (verified.isNotEmpty()) {
+                            val ranked = helper.rankAndEnrichNodes(verified)
+                            addNodesToGlobalPool(appCtx, ranked)
+                        }
+                    } else {
+                        val channel = Channel<TunnelNode>(Channel.UNLIMITED)
+                        val seenHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+                        val targetTotal = 22
+                        coroutineScope {
+                            launch {
+                                try {
+                                    coroutineScope {
+                                        PUBLIC_FEEDS.map { (feedUrl, defaultProto) ->
+                                            async {
+                                                runCatching {
+                                                    val conn = (URL(feedUrl).openConnection() as HttpURLConnection).apply {
+                                                        connectTimeout = 3200
+                                                        readTimeout = 3200
+                                                        requestMethod = "GET"
+                                                        setRequestProperty("User-Agent", SAFE_HTTP_USER_AGENT)
+                                                        setRequestProperty("Accept", "text/plain,*/*")
+                                                    }
+                                                    conn.inputStream.bufferedReader().use { reader ->
+                                                        parseNodeList(reader.readText(), defaultProto).take(70)
+                                                    }
+                                                }.getOrDefault(emptyList())
+                                                    .shuffled()
+                                                    .forEach { node ->
+                                                        if (!globalFlaggedHosts.contains(node.host) &&
+                                                            !used.contains(node.host) &&
+                                                            seenHosts.add(node.host)
+                                                        ) {
+                                                            channel.trySend(node)
+                                                        }
+                                                    }
+                                            }
+                                        }.awaitAll()
+                                    }
+                                } finally {
+                                    channel.close()
+                                }
+                            }
+
+                            val workers = List(18) {
+                                async {
+                                    for (node in channel) {
+                                        if (synchronized(globalPoolLock) { globalVerifiedPool.size } >= targetTotal) break
+                                        val latency = helper.testInstagramTlsThroughNodeFast(node, 1600, 1800)
+                                        if (latency != null) {
+                                            val enriched = helper.enrichNodeGeo(node.copy(latencyMs = latency))
+                                            addNodesToGlobalPool(appCtx, listOf(enriched))
+                                        }
+                                    }
+                                }
+                            }
+                            workers.awaitAll()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort background warm-up
+                } finally {
+                    _isWarmingPool.value = false
+                }
+            }
+        }
 
         fun subnet24(host: String): String {
             val parts = host.trim().split('.')

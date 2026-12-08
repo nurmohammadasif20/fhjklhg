@@ -157,6 +157,11 @@ class BrowserRepository(
         appSettingsDao.updateCameraPermissionEnabled(enabled)
     }
 
+    suspend fun setAutoIpOnOpen(enabled: Boolean) {
+        ensureSettingsInitialized()
+        appSettingsDao.updateAutoIpOnOpen(enabled)
+    }
+
     fun getPinnedLinks(browserId: String): Flow<List<PinnedLink>> =
         pinnedLinkDao.getLinksForBrowser(browserId)
 
@@ -252,7 +257,8 @@ class BrowserRepository(
         saveSeparator = saveSeparator,
         privacyShieldEnabled = privacyShieldEnabled,
         autoSignupEnabled = autoSignupEnabled,
-        cameraPermissionEnabled = cameraPermissionEnabled
+        cameraPermissionEnabled = cameraPermissionEnabled,
+        autoIpOnOpenEnabled = autoIpOnOpenEnabled
     )
 
     companion object {

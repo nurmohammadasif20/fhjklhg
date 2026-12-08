@@ -65,6 +65,8 @@ fun BlastBrowserScreen(
     val appSettings by browserViewModel.appSettings.collectAsStateWithLifecycle()
     val proxyState by browserViewModel.proxyState.collectAsStateWithLifecycle()
     val tunnelState by browserViewModel.tunnelState.collectAsStateWithLifecycle()
+    val tunnelPoolSize by browserViewModel.tunnelPoolSize.collectAsStateWithLifecycle()
+    val isWarmingTunnelPool by browserViewModel.isWarmingTunnelPool.collectAsStateWithLifecycle()
     val utlsState by browserViewModel.utlsState.collectAsStateWithLifecycle()
     val clearInProgress by browserViewModel.clearInProgress.collectAsStateWithLifecycle()
     val cameraPermissionEnabled by browserViewModel.cameraPermissionEnabled.collectAsStateWithLifecycle()
@@ -326,6 +328,8 @@ fun BlastBrowserScreen(
                     configuredCookieKey = appSettings.cookieKey,
                     isSaveConfigured = appSettings.isSaveConfigured,
                     clearInProgress = clearInProgress,
+                    autoIpOnOpenEnabled = appSettings.autoIpOnOpenEnabled,
+                    onToggleAutoIpOnOpen = { browserViewModel.toggleAutoIpOnOpen() },
                     onToggleTunnel = { browserViewModel.toggleTunnel() },
                     onShowTunnelDialog = { showTunnelDialog = true },
                     onRotateTunnelIp = { browserViewModel.rotateTunnelIp() },
@@ -408,6 +412,10 @@ fun BlastBrowserScreen(
                             onToggleTunnel = { browserViewModel.toggleTunnel() },
                             onRotateTunnelIp = { browserViewModel.rotateTunnelIp() },
                             onShowTunnelDialog = { showTunnelDialog = true },
+                            autoIpOnOpenEnabled = appSettings.autoIpOnOpenEnabled,
+                            tunnelPoolSize = tunnelPoolSize,
+                            isWarmingPool = isWarmingTunnelPool,
+                            onToggleAutoIpOnOpen = { browserViewModel.toggleAutoIpOnOpen() },
                             cameraEnabled = cameraPermissionEnabled,
                             onToggleCamera = { handleToggleCameraPermission() },
                             onOpenCameraSettings = { showCameraSettingsDialog = true },
@@ -647,6 +655,10 @@ fun BlastBrowserScreen(
         TunnelStatusDialog(
             tunnelState = tunnelState,
             customPoolText = browserViewModel.getCustomTunnelPool(),
+            autoIpOnOpenEnabled = appSettings.autoIpOnOpenEnabled,
+            tunnelPoolSize = tunnelPoolSize,
+            isWarmingPool = isWarmingTunnelPool,
+            onToggleAutoIpOnOpen = { browserViewModel.toggleAutoIpOnOpen() },
             onToggleTunnel = { browserViewModel.toggleTunnel() },
             onRotateIp = { browserViewModel.rotateTunnelIp() },
             onSaveCustomPool = { browserViewModel.saveCustomTunnelPool(it) },

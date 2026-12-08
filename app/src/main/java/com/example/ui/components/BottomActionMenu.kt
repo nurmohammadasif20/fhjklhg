@@ -67,6 +67,8 @@ fun BottomActionMenu(
     configuredCookieKey: String,
     isSaveConfigured: Boolean,
     clearInProgress: Boolean,
+    autoIpOnOpenEnabled: Boolean = false,
+    onToggleAutoIpOnOpen: () -> Unit = {},
     onToggleTunnel: () -> Unit,
     onShowTunnelDialog: () -> Unit,
     onRotateTunnelIp: () -> Unit,
@@ -144,6 +146,21 @@ fun BottomActionMenu(
                         onClick = onRotateTunnelIp
                     )
                 }
+            }
+
+            item(key = "auto_ip_on_open") {
+                ActionMenuPill(
+                    label = if (autoIpOnOpenEnabled) "Auto IP ON" else "Auto IP",
+                    icon = Icons.Rounded.Bolt,
+                    testTag = "auto_ip_button",
+                    highlighted = autoIpOnOpenEnabled,
+                    accentDotColor = if (autoIpOnOpenEnabled) Color.White else null,
+                    activeContainerColor = if (autoIpOnOpenEnabled) BlastEmerald else null,
+                    activeContentColor = if (autoIpOnOpenEnabled) Color.White else null,
+                    activeBorderColor = if (autoIpOnOpenEnabled) BlastEmeraldBright else null,
+                    onClick = onToggleAutoIpOnOpen,
+                    onLongClick = onShowTunnelDialog
+                )
             }
 
             item(key = "randomize_device") {
