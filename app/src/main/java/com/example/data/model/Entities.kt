@@ -113,7 +113,9 @@ data class AppSettingsEntity(
     val privacyShieldEnabled: Boolean = true,
     val autoSignupEnabled: Boolean = false,
     val cameraPermissionEnabled: Boolean = false,
-    val autoIpOnOpenEnabled: Boolean = false
+    val autoIpOnOpenEnabled: Boolean = false,
+    val autoVpnEnabled: Boolean = false,
+    val autoVpnCountry: String = ""
 )
 
 @Entity(

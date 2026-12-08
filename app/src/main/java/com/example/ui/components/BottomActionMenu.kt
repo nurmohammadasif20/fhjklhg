@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.browser.AutoVpnState
 import com.example.browser.TunnelState
 import com.example.browser.UtlsEngineState
 import com.example.data.model.ProxyState
@@ -67,8 +69,11 @@ fun BottomActionMenu(
     configuredCookieKey: String,
     isSaveConfigured: Boolean,
     clearInProgress: Boolean,
-    autoIpOnOpenEnabled: Boolean = false,
-    onToggleAutoIpOnOpen: () -> Unit = {},
+    autoVpnEnabled: Boolean = false,
+    vpnState: AutoVpnState = AutoVpnState.Off,
+    onToggleAutoVpn: () -> Unit = {},
+    onRotateAutoVpn: () -> Unit = {},
+    onShowAutoVpnDialog: () -> Unit = {},
     onToggleTunnel: () -> Unit,
     onShowTunnelDialog: () -> Unit,
     onRotateTunnelIp: () -> Unit,
@@ -148,19 +153,55 @@ fun BottomActionMenu(
                 }
             }
 
-            item(key = "auto_ip_on_open") {
+            item(key = "auto_vpn_control") {
+                val vpnConnected = vpnState is AutoVpnState.Connected
+                val vpnConnecting = vpnState is AutoVpnState.Connecting
+                val vpnError = vpnState is AutoVpnState.Error
+                val vpnLabel = when (vpnState) {
+                    is AutoVpnState.Connected -> "VPN • ${vpnState.server.shortCountryDisplay}"
+                    is AutoVpnState.Connecting -> "VPN..."
+                    is AutoVpnState.Error -> if (autoVpnEnabled) "VPN Retry" else "Auto VPN"
+                    AutoVpnState.Off -> if (autoVpnEnabled) "Auto VPN ON" else "Auto VPN"
+                }
+                val vpnHighlighted = autoVpnEnabled || vpnConnected || vpnConnecting
                 ActionMenuPill(
-                    label = if (autoIpOnOpenEnabled) "Auto IP ON" else "Auto IP",
-                    icon = Icons.Rounded.Bolt,
-                    testTag = "auto_ip_button",
-                    highlighted = autoIpOnOpenEnabled,
-                    accentDotColor = if (autoIpOnOpenEnabled) Color.White else null,
-                    activeContainerColor = if (autoIpOnOpenEnabled) BlastEmerald else null,
-                    activeContentColor = if (autoIpOnOpenEnabled) Color.White else null,
-                    activeBorderColor = if (autoIpOnOpenEnabled) BlastEmeraldBright else null,
-                    onClick = onToggleAutoIpOnOpen,
-                    onLongClick = onShowTunnelDialog
+                    label = vpnLabel,
+                    icon = Icons.Rounded.VpnKey,
+                    testTag = "auto_vpn_button",
+                    highlighted = vpnHighlighted,
+                    accentDotColor = when {
+                        vpnConnected || autoVpnEnabled -> Color.White
+                        vpnConnecting -> WarningAmber
+                        vpnError -> ErrorRed
+                        else -> null
+                    },
+                    activeContainerColor = when {
+                        vpnConnecting -> null
+                        vpnConnected || autoVpnEnabled -> BlastEmerald
+                        else -> null
+                    },
+                    activeContentColor = if (!vpnConnecting && (vpnConnected || autoVpnEnabled)) Color.White else null,
+                    activeBorderColor = when {
+                        vpnConnecting -> WarningAmber
+                        vpnConnected || autoVpnEnabled -> BlastEmeraldBright
+                        else -> null
+                    },
+                    isLoading = vpnConnecting,
+                    onClick = onToggleAutoVpn,
+                    onLongClick = onShowAutoVpnDialog
                 )
+            }
+
+            if (vpnState is AutoVpnState.Connected) {
+                item(key = "auto_vpn_next") {
+                    ActionMenuPill(
+                        label = "Next VPN",
+                        icon = Icons.Rounded.Autorenew,
+                        testTag = "auto_vpn_rotate_button",
+                        highlighted = true,
+                        onClick = onRotateAutoVpn
+                    )
+                }
             }
 
             item(key = "randomize_device") {

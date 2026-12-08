@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
+import com.example.browser.AutoVpnState
 import com.example.browser.PhoneCatalog
 import com.example.browser.TunnelState
 import com.example.browser.UrlUtils
@@ -85,10 +87,12 @@ fun HomeQuickLaunchGrid(
     onToggleTunnel: () -> Unit,
     onRotateTunnelIp: () -> Unit,
     onShowTunnelDialog: () -> Unit,
-    autoIpOnOpenEnabled: Boolean = false,
-    tunnelPoolSize: Int = 0,
-    isWarmingPool: Boolean = false,
-    onToggleAutoIpOnOpen: () -> Unit = {},
+    autoVpnEnabled: Boolean = false,
+    vpnState: AutoVpnState = AutoVpnState.Off,
+    vpnCountryCount: Int = 0,
+    onToggleAutoVpn: () -> Unit = {},
+    onRotateAutoVpn: () -> Unit = {},
+    onShowAutoVpnDialog: () -> Unit = {},
     cameraEnabled: Boolean = false,
     onToggleCamera: () -> Unit = {},
     onOpenCameraSettings: () -> Unit = {},
@@ -352,82 +356,139 @@ fun HomeQuickLaunchGrid(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Auto IP on Browser Open (<1s pre-warmed fast IP switch)
-                    val autoIpBorder = if (autoIpOnOpenEnabled) {
-                        BlastEmeraldBright.copy(alpha = 0.75f)
-                    } else {
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    // Independent Multi-Country Auto VPN (System OpenVPN) Card
+                    val vpnConnected = vpnState is AutoVpnState.Connected
+                    val vpnConnecting = vpnState is AutoVpnState.Connecting
+                    val autoVpnBorder = when {
+                        vpnConnecting -> WarningAmber.copy(alpha = 0.75f)
+                        vpnConnected || autoVpnEnabled -> BlastEmeraldBright.copy(alpha = 0.75f)
+                        vpnState is AutoVpnState.Error -> ErrorRed.copy(alpha = 0.6f)
+                        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                     }
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = if (autoIpOnOpenEnabled) {
+                        color = if (vpnConnected || autoVpnEnabled) {
                             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
                         } else {
                             MaterialTheme.colorScheme.surface
                         },
-                        border = BorderStroke(1.dp, autoIpBorder),
+                        border = BorderStroke(1.dp, autoVpnBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .combinedClickable(
-                                onClick = onToggleAutoIpOnOpen,
-                                onLongClick = onShowTunnelDialog
+                                onClick = onToggleAutoVpn,
+                                onLongClick = onShowAutoVpnDialog
                             )
-                            .testTag("home_auto_ip_card")
+                            .testTag("home_auto_vpn_card")
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bolt,
-                                contentDescription = if (autoIpOnOpenEnabled) "Auto IP ON" else "Auto IP OFF",
-                                tint = if (autoIpOnOpenEnabled) BlastEmeraldBright else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            if (vpnConnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.VpnKey,
+                                    contentDescription = if (autoVpnEnabled || vpnConnected) "Auto VPN ON" else "Auto VPN OFF",
+                                    tint = if (vpnConnected || autoVpnEnabled) BlastEmeraldBright else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(8.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (autoIpOnOpenEnabled) "Auto IP ON (Fast Open)" else "Auto IP on Open",
+                                    text = when (vpnState) {
+                                        is AutoVpnState.Connected -> "Auto VPN • ${vpnState.server.countryDisplay}"
+                                        is AutoVpnState.Connecting -> "Auto VPN Connecting..."
+                                        is AutoVpnState.Error -> if (autoVpnEnabled) "Auto VPN ON (Retry)" else "Auto VPN"
+                                        AutoVpnState.Off -> if (autoVpnEnabled) "Auto VPN ON" else "Auto VPN (Multi-Country)"
+                                    },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                val autoIpSubtitle = when {
-                                    autoIpOnOpenEnabled && tunnelPoolSize > 0 ->
-                                        "Fresh IP connects <1s • $tunnelPoolSize fast IPs ready"
-                                    autoIpOnOpenEnabled && isWarmingPool ->
-                                        "Warming fast IP pool in background..."
-                                    autoIpOnOpenEnabled ->
-                                        "Auto-connects new IP when opening a browser"
-                                    else ->
-                                        "Tap to auto-connect new IP on every browser open"
+                                val vpnSubtitle = when (vpnState) {
+                                    is AutoVpnState.Connected -> {
+                                        val speedOrPing = vpnState.server.speedMbpsLabel.ifBlank { "${vpnState.server.pingMs}ms" }
+                                        "${vpnState.server.ip} • $speedOrPing • Tap Countries"
+                                    }
+                                    is AutoVpnState.Connecting -> vpnState.statusText
+                                    is AutoVpnState.Error -> vpnState.message
+                                    AutoVpnState.Off -> if (autoVpnEnabled) {
+                                        if (vpnCountryCount > 0) "Auto-connects fast VPN ($vpnCountryCount countries)" else "Auto-connects multi-country VPN"
+                                    } else {
+                                        "Independent OpenVPN across multiple countries"
+                                    }
                                 }
                                 Text(
-                                    text = autoIpSubtitle,
+                                    text = vpnSubtitle,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (autoIpOnOpenEnabled && isWarmingPool && tunnelPoolSize == 0) {
-                                CircularProgressIndicator(
+                            if (vpnConnected) {
+                                Surface(
+                                    onClick = onRotateAutoVpn,
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
-                                        .padding(end = 8.dp)
-                                        .size(16.dp),
-                                    strokeWidth = 2.dp
-                                )
+                                        .padding(end = 6.dp)
+                                        .heightIn(min = 36.dp)
+                                        .testTag("home_vpn_rotate_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Autorenew,
+                                            contentDescription = "Switch VPN country",
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "Next",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    onClick = onShowAutoVpnDialog,
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .heightIn(min = 36.dp)
+                                        .testTag("home_vpn_servers_button")
+                                ) {
+                                    Text(
+                                        text = if (vpnCountryCount > 0) "${vpnCountryCount}C" else "List",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                                    )
+                                }
                             }
                             Switch(
-                                checked = autoIpOnOpenEnabled,
-                                onCheckedChange = { onToggleAutoIpOnOpen() },
+                                checked = autoVpnEnabled,
+                                onCheckedChange = { onToggleAutoVpn() },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Color.White,
                                     checkedTrackColor = BlastEmerald
                                 ),
-                                modifier = Modifier.testTag("home_auto_ip_switch")
+                                modifier = Modifier.testTag("home_auto_vpn_switch")
                             )
                         }
                     }

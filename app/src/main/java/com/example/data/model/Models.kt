@@ -1,5 +1,7 @@
 package com.example.data.model
 
+import android.content.Intent
+
 enum class UserAgentType(
     val displayName: String,
     val shortName: String
@@ -194,7 +196,9 @@ data class AppSettings(
     val privacyShieldEnabled: Boolean = true,
     val autoSignupEnabled: Boolean = false,
     val cameraPermissionEnabled: Boolean = false,
-    val autoIpOnOpenEnabled: Boolean = false
+    val autoIpOnOpenEnabled: Boolean = false,
+    val autoVpnEnabled: Boolean = false,
+    val autoVpnCountry: String = ""
 ) {
     val isProxyConfigured: Boolean
         get() = proxyHost.isNotBlank() && proxyPort in 1..65535
@@ -216,4 +220,5 @@ sealed interface BrowserActionEvent {
     data object OpenUtlsDialog : BrowserActionEvent
     data object MultiProfileUnavailable : BrowserActionEvent
     data class OpenTelegramVault(val targetHash: String = "", val popupMode: Boolean = false) : BrowserActionEvent
+    data class RequestVpnPermission(val prepareIntent: Intent) : BrowserActionEvent
 }

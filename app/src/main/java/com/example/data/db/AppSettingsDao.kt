@@ -47,4 +47,10 @@ interface AppSettingsDao {
 
     @Query("UPDATE app_settings SET autoIpOnOpenEnabled = :enabled WHERE id = 1")
     suspend fun updateAutoIpOnOpen(enabled: Boolean)
+
+    @Query("UPDATE app_settings SET autoVpnEnabled = :enabled WHERE id = 1")
+    suspend fun updateAutoVpnEnabled(enabled: Boolean)
+
+    @Query("UPDATE app_settings SET autoVpnCountry = :countryCode WHERE id = 1")
+    suspend fun updateAutoVpnCountry(countryCode: String)
 }

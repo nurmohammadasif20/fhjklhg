@@ -400,10 +400,6 @@ fun PrivacyShieldDialog(
 fun TunnelStatusDialog(
     tunnelState: com.example.browser.TunnelState,
     customPoolText: String,
-    autoIpOnOpenEnabled: Boolean = false,
-    tunnelPoolSize: Int = 0,
-    isWarmingPool: Boolean = false,
-    onToggleAutoIpOnOpen: () -> Unit = {},
     onToggleTunnel: () -> Unit,
     onRotateIp: () -> Unit,
     onSaveCustomPool: (String) -> Unit,
@@ -444,49 +440,6 @@ fun TunnelStatusDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-                Surface(
-                    onClick = onToggleAutoIpOnOpen,
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (autoIpOnOpenEnabled) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("tunnel_dialog_auto_ip_row")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Auto IP on Browser Open",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                            Text(
-                                text = when {
-                                    tunnelPoolSize > 0 -> "$tunnelPoolSize pre-verified fast IPs ready (<1s)"
-                                    isWarmingPool -> "Warming fast IP pool..."
-                                    else -> "Connects fresh IP before opening browsers"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = autoIpOnOpenEnabled,
-                            onCheckedChange = { onToggleAutoIpOnOpen() },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = BlastEmerald
-                            ),
-                            modifier = Modifier.testTag("tunnel_dialog_auto_ip_switch")
-                        )
-                    }
                 }
                 OutlinedTextField(
                     value = poolInput,

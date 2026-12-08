@@ -15,6 +15,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.TelegramActivity
 import com.example.browser.ApkCloneManager
+import com.example.browser.AutoVpnManager
+import com.example.browser.AutoVpnState
 import com.example.browser.AutomationPhase
 import com.example.browser.BrowserCatalog
 import com.example.browser.BrowserIdentitySnapshot
@@ -39,6 +41,8 @@ import com.example.browser.UrlUtils
 import com.example.browser.UserAgentProvider
 import com.example.browser.UtlsEngineManager
 import com.example.browser.UtlsEngineState
+import com.example.browser.VpnCountrySummary
+import com.example.browser.VpnServerNode
 import com.example.browser.WebViewStore
 import com.example.browser.XAutomationPhase
 import com.example.data.db.AppDatabase
@@ -91,6 +95,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
     private val mainExecutor = ContextCompat.getMainExecutor(application)
 
+    private val autoVpnManager = AutoVpnManager(application)
     private val tunnelManagers = ConcurrentHashMap<String, FreeTunnelManager>()
     private val _tunnelStatesByBrowser = MutableStateFlow<Map<String, TunnelState>>(emptyMap())
     private val _proxyStatesByBrowser = MutableStateFlow<Map<String, ProxyState>>(emptyMap())
@@ -130,8 +135,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         initialValue = AppSettings()
     )
 
-    val tunnelPoolSize: StateFlow<Int> = FreeTunnelManager.globalPoolSize
-    val isWarmingTunnelPool: StateFlow<Boolean> = FreeTunnelManager.isWarmingPool
+    val vpnState: StateFlow<AutoVpnState> = autoVpnManager.vpnState
+    val vpnServers: StateFlow<List<VpnServerNode>> = autoVpnManager.servers
+    val vpnCountries: StateFlow<List<VpnCountrySummary>> = autoVpnManager.countries
+    val isRefreshingVpnServers: StateFlow<Boolean> = autoVpnManager.isRefreshing
 
     private val _osCameraGranted = MutableStateFlow(checkOsCameraPermission())
     val osCameraGranted: StateFlow<Boolean> = _osCameraGranted.asStateFlow()
@@ -195,15 +202,66 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val routingMutex = Mutex()
     private val geoSyncJobs = ConcurrentHashMap<String, Job>()
     private val routingJobsByBrowser = ConcurrentHashMap<String, Job>()
-    private val manuallyDisconnectedBrowsers = ConcurrentHashMap.newKeySet<String>()
+    private var pendingVpnServerAfterPermission: VpnServerNode? = null
+    private var pendingVpnCountryAfterPermission: String? = null
     private val recentPickedPresetIds = ArrayDeque<String>()
     private val secureRandom = java.security.SecureRandom()
 
     init {
         TelegramAutomationBus.ensureInitialized(application)
         webViewStore.updateXAutoForAll(TelegramAutomationBus.snapshot().xAutoEnabled)
+        observeAutoVpnState()
         loadSavedSessions()
         observeTelegramAutomationBus()
+    }
+
+    private fun observeAutoVpnState() {
+        viewModelScope.launch {
+            var lastAppliedVpnKey = ""
+            var wasVpnConnected = false
+            autoVpnManager.vpnState.collect { state ->
+                when (state) {
+                    is AutoVpnState.Connected -> {
+                        wasVpnConnected = true
+                        val key = state.server.uniqueKey
+                        if (key != lastAppliedVpnKey) {
+                            lastAppliedVpnKey = key
+                            val active = currentBrowser()
+                            if (active != null) {
+                                localHeaderSanitizerProxy.closeSocketsForBrowser(active.id)
+                                val hasFreeIp = _tunnelStatesByBrowser.value[active.id] is TunnelState.Connected
+                                val hasManualProxy = active.proxyEnabled && active.isProxyConfigured
+                                if (!hasFreeIp && !hasManualProxy) {
+                                    val vpnGeo = PrivacyFingerprintShield.IpGeoOverride(
+                                        countryCode = state.server.countryCode,
+                                        city = "",
+                                        latitude = state.server.lat,
+                                        longitude = state.server.lon
+                                    ).takeIf { it.isForeign }
+                                    applyNetworkGeoToBrowser(active.id, state.server.timezone, vpnGeo, reloadIfGeoChanged = false)
+                                }
+                            }
+                        }
+                    }
+                    AutoVpnState.Off, is AutoVpnState.Error -> {
+                        if (wasVpnConnected) {
+                            wasVpnConnected = false
+                            lastAppliedVpnKey = ""
+                            val active = currentBrowser()
+                            if (active != null) {
+                                localHeaderSanitizerProxy.closeSocketsForBrowser(active.id)
+                                val hasFreeIp = _tunnelStatesByBrowser.value[active.id] is TunnelState.Connected
+                                val hasManualProxy = active.proxyEnabled && active.isProxyConfigured
+                                if (!hasFreeIp && !hasManualProxy) {
+                                    syncDirectTimezoneAsync(active.id)
+                                }
+                            }
+                        }
+                    }
+                    is AutoVpnState.Connecting -> Unit
+                }
+            }
+        }
     }
 
     private fun observeTelegramAutomationBus() {
@@ -410,9 +468,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun loadSavedSessions() {
         viewModelScope.launch(Dispatchers.IO) {
             val initialSettings = repository.ensureSettingsInitialized()
-            if (initialSettings.autoIpOnOpenEnabled) {
-                FreeTunnelManager.loadGlobalPoolFromDiskIfEmpty(getApplication())
-                FreeTunnelManager.warmGlobalPoolAsync(getApplication())
+            if (initialSettings.autoVpnEnabled) {
+                autoVpnManager.warmPoolAsync()
             }
             var allWithTabs = repository.getAllBrowsersWithTabs()
 
@@ -561,18 +618,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             if (activeSession != null) {
                 syncSanitizerHeaderProfileImmediately(activeSession)
-                val shouldAutoIpBoot = initialSettings.autoIpOnOpenEnabled &&
-                    !(activeSession.proxyEnabled && activeSession.isProxyConfigured) &&
-                    ProxyManager.isSupported()
-                val autoIpBootConnected = if (shouldAutoIpBoot) {
-                    withTimeoutOrNull(4000L) {
-                        suspendConnectFastTunnel(activeSession.id, activeSession.name)
-                    } == true
+                val connectedVpnServer = if (initialSettings.autoVpnEnabled && autoVpnManager.hasVpnPermission()) {
+                    withTimeoutOrNull(7500L) {
+                        autoVpnManager.connectFastSuspend(
+                            preferredCountryCode = initialSettings.autoVpnCountry,
+                            rotateToDifferentCountry = false
+                        ).getOrNull()
+                    }
                 } else {
-                    false
+                    null
                 }
-                if (!autoIpBootConnected) {
-                    reconcileNetworkProxyRouting(silent = true)
+                if (connectedVpnServer != null) {
+                    val vpnGeo = PrivacyFingerprintShield.IpGeoOverride(
+                        countryCode = connectedVpnServer.countryCode,
+                        city = "",
+                        latitude = connectedVpnServer.lat,
+                        longitude = connectedVpnServer.lon
+                    ).takeIf { it.isForeign }
+                    applyNetworkGeoToBrowser(activeSession.id, connectedVpnServer.timezone, vpnGeo, reloadIfGeoChanged = false)
+                }
+                reconcileNetworkProxyRouting(silent = true)
+                if (connectedVpnServer == null) {
                     if (willAutoOpenStartup || hasRestoredActiveTab) {
                         withTimeoutOrNull(2200L) {
                             if (activeSession.proxyEnabled && activeSession.isProxyConfigured) {
@@ -753,7 +819,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             TelegramAutomationBus.setAutoEnabled(getApplication(), false)
         }
 
-        manuallyDisconnectedBrowsers.remove(newBrowserId)
         routingJobsByBrowser[newBrowserId]?.cancel()
         routingJobsByBrowser[newBrowserId] = viewModelScope.launch(Dispatchers.IO) {
             val caTrusted = utlsEngineManager.isCaTrustedBySystem()
@@ -790,14 +855,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
             repository.seedDefaultPinnedLinksIfEmpty(newBrowserId)
-            val autoIpEnabled = appSettings.value.autoIpOnOpenEnabled && ProxyManager.isSupported()
-            val connectedFast = if (autoIpEnabled) {
-                suspendConnectFastTunnel(newBrowserId, name)
+            val connectedVpnServer = if (appSettings.value.autoVpnEnabled && autoVpnManager.hasVpnPermission()) {
+                withTimeoutOrNull(8000L) {
+                    autoVpnManager.connectFastSuspend(
+                        preferredCountryCode = appSettings.value.autoVpnCountry,
+                        rotateToDifferentCountry = true
+                    ).getOrNull()
+                }
             } else {
-                false
+                null
             }
-            if (!connectedFast) {
-                reconcileNetworkProxyRouting(silent = true)
+            if (connectedVpnServer != null) {
+                localHeaderSanitizerProxy.closeSocketsForBrowser(newBrowserId)
+                val vpnGeo = PrivacyFingerprintShield.IpGeoOverride(
+                    countryCode = connectedVpnServer.countryCode,
+                    city = "",
+                    latitude = connectedVpnServer.lat,
+                    longitude = connectedVpnServer.lon
+                ).takeIf { it.isForeign }
+                applyNetworkGeoToBrowser(newBrowserId, connectedVpnServer.timezone, vpnGeo, reloadIfGeoChanged = false)
+                _events.tryEmit(
+                    BrowserActionEvent.Message("$name VPN: ${connectedVpnServer.countryDisplay} (${connectedVpnServer.ip})")
+                )
+            }
+            reconcileNetworkProxyRouting(silent = true)
+            if (connectedVpnServer == null) {
                 syncDirectTimezoneAsync(newBrowserId)
             }
         }
@@ -812,12 +894,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun switchBrowser(browserId: String) {
         if (_activeBrowserId.value == browserId) return
         val target = _browserSessions.value.firstOrNull { it.id == browserId } ?: return
-        val needsAutoIpOnSwitch = appSettings.value.autoIpOnOpenEnabled &&
-            (_tunnelStatesByBrowser.value[browserId] ?: TunnelState.Off) is TunnelState.Off &&
-            !(target.proxyEnabled && target.isProxyConfigured) &&
-            ProxyManager.isSupported() &&
-            !manuallyDisconnectedBrowsers.contains(browserId)
-        val needsSwitchGeoWait = (needsAutoIpOnSwitch || webViewStore.getTimezoneForBrowser(browserId).isBlank()) &&
+        val needsAutoVpnOnSwitch = appSettings.value.autoVpnEnabled &&
+            autoVpnManager.vpnState.value !is AutoVpnState.Connected &&
+            autoVpnManager.hasVpnPermission()
+        val needsSwitchGeoWait = (needsAutoVpnOnSwitch || webViewStore.getTimezoneForBrowser(browserId).isBlank()) &&
             target.tabs.any { it.url.isNotBlank() && it.loadRequestId == 1L }
         if (needsSwitchGeoWait) {
             updateBrowserInState(browserId) { cur ->
@@ -843,17 +923,43 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         routingJobsByBrowser[browserId] = viewModelScope.launch(Dispatchers.IO) {
             repository.setActiveBrowser(browserId)
             repository.seedDefaultPinnedLinksIfEmpty(browserId)
-            val autoConnected = if (needsAutoIpOnSwitch) {
-                suspendConnectFastTunnel(browserId, target.name)
+            val connectedVpnServer = if (needsAutoVpnOnSwitch) {
+                withTimeoutOrNull(8000L) {
+                    autoVpnManager.connectFastSuspend(
+                        preferredCountryCode = appSettings.value.autoVpnCountry,
+                        rotateToDifferentCountry = false
+                    ).getOrNull()
+                }
             } else {
-                false
+                null
             }
-            if (!autoConnected) {
-                reconcileNetworkProxyRouting(silent = true)
+            if (connectedVpnServer != null &&
+                (_tunnelStatesByBrowser.value[browserId] !is TunnelState.Connected) &&
+                !(target.proxyEnabled && target.isProxyConfigured)
+            ) {
+                localHeaderSanitizerProxy.closeSocketsForBrowser(browserId)
+                val vpnGeo = PrivacyFingerprintShield.IpGeoOverride(
+                    countryCode = connectedVpnServer.countryCode,
+                    city = "",
+                    latitude = connectedVpnServer.lat,
+                    longitude = connectedVpnServer.lon
+                ).takeIf { it.isForeign }
+                applyNetworkGeoToBrowser(browserId, connectedVpnServer.timezone, vpnGeo, reloadIfGeoChanged = false)
             }
+            reconcileNetworkProxyRouting(silent = true)
             val tState = _tunnelStatesByBrowser.value[browserId]
+            val vpnConnectedNow = autoVpnManager.vpnState.value as? AutoVpnState.Connected
+            if (vpnConnectedNow != null && tState !is TunnelState.Connected && !(target.proxyEnabled && target.isProxyConfigured)) {
+                val vpnGeo = PrivacyFingerprintShield.IpGeoOverride(
+                    countryCode = vpnConnectedNow.server.countryCode,
+                    city = "",
+                    latitude = vpnConnectedNow.server.lat,
+                    longitude = vpnConnectedNow.server.lon
+                ).takeIf { it.isForeign }
+                applyNetworkGeoToBrowser(browserId, vpnConnectedNow.server.timezone, vpnGeo, reloadIfGeoChanged = false)
+            }
             if (needsSwitchGeoWait) {
-                if (tState !is TunnelState.Connected) {
+                if (tState !is TunnelState.Connected && vpnConnectedNow == null) {
                     awaitOrRunGeoSyncForBrowser(target)
                 }
                 val loadId = System.nanoTime()
@@ -864,7 +970,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         }
                     )
                 }
-            } else if (tState !is TunnelState.Connected && webViewStore.getTimezoneForBrowser(browserId).isBlank()) {
+            } else if (tState !is TunnelState.Connected && vpnConnectedNow == null && webViewStore.getTimezoneForBrowser(browserId).isBlank()) {
                 if (target.proxyEnabled && target.isProxyConfigured) {
                     val creds = if (target.proxyHasCredentials) secureProxyStore.loadCredentials(browserId) else null
                     syncProxyTimezoneAsync(
@@ -907,7 +1013,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         geoSyncJobs.remove(browserId)?.cancel()
         routingJobsByBrowser.remove(browserId)?.cancel()
-        manuallyDisconnectedBrowsers.remove(browserId)
         tunnelManagers.remove(browserId)?.stopTunnel()
         _tunnelStatesByBrowser.update { it - browserId }
         _proxyStatesByBrowser.update { it - browserId }
@@ -968,7 +1073,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.updateActiveTabIndex(browser.id, newIndex)
             if (needsWait) {
                 if (needsRoutingWait) {
-                    withTimeoutOrNull(6000L) { activeRouting?.join() }
+                    withTimeoutOrNull(8500L) { activeRouting?.join() }
                 }
                 if (needsGeoWait) {
                     awaitOrRunGeoSyncForBrowser(browser)
@@ -1020,7 +1125,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.updateActiveTabIndex(browserId, newIndex)
             if (needsWait) {
                 if (needsRoutingWait) {
-                    withTimeoutOrNull(6000L) { activeRouting?.join() }
+                    withTimeoutOrNull(8500L) { activeRouting?.join() }
                 }
                 if (needsGeoWait) {
                     awaitOrRunGeoSyncForBrowser(browser)
@@ -1118,7 +1223,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.updateTabUrlAndTitle(tab.id, normalized, title)
             if (needsWait) {
                 if (needsRoutingWait) {
-                    withTimeoutOrNull(6000L) { activeRouting?.join() }
+                    withTimeoutOrNull(8500L) { activeRouting?.join() }
                 }
                 if (needsGeoWait) {
                     awaitOrRunGeoSyncForBrowser(browser)
@@ -1942,90 +2047,165 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    fun toggleAutoIpOnOpen() {
-        val next = !appSettings.value.autoIpOnOpenEnabled
-        viewModelScope.launch(Dispatchers.IO) {
-            repository.setAutoIpOnOpen(next)
-        }
-        if (next) {
-            _events.tryEmit(BrowserActionEvent.Message("Auto IP ON — Fast fresh IP on browser open"))
-            FreeTunnelManager.loadGlobalPoolFromDiskIfEmpty(getApplication())
-            FreeTunnelManager.warmGlobalPoolAsync(getApplication(), getCustomTunnelPool())
-            val active = currentBrowser()
-            if (active != null &&
-                (_tunnelStatesByBrowser.value[active.id] ?: TunnelState.Off) is TunnelState.Off &&
-                !(active.proxyEnabled && active.isProxyConfigured) &&
-                ProxyManager.isSupported()
-            ) {
-                manuallyDisconnectedBrowsers.remove(active.id)
-                val targetId = active.id
-                val targetName = active.name
-                routingJobsByBrowser[targetId]?.cancel()
-                routingJobsByBrowser[targetId] = viewModelScope.launch(Dispatchers.IO) {
-                    val connected = suspendConnectFastTunnel(targetId, targetName)
-                    if (!connected) {
-                        reconcileNetworkProxyRouting(silent = true)
-                    }
-                }
+    fun toggleAutoVpn() {
+        val currentlyEnabled = appSettings.value.autoVpnEnabled
+        if (currentlyEnabled) {
+            pendingVpnServerAfterPermission = null
+            pendingVpnCountryAfterPermission = null
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.setAutoVpnEnabled(false)
             }
+            autoVpnManager.disconnect()
+            _events.tryEmit(BrowserActionEvent.Message("Auto VPN OFF"))
+            return
+        }
+        val prep = autoVpnManager.prepareVpnIntent()
+        if (prep != null) {
+            pendingVpnServerAfterPermission = null
+            pendingVpnCountryAfterPermission = appSettings.value.autoVpnCountry
+            _events.tryEmit(BrowserActionEvent.RequestVpnPermission(prep))
+            return
+        }
+        enableAndConnectAutoVpn()
+    }
+
+    fun onVpnPermissionResult(granted: Boolean) {
+        val specificServer = pendingVpnServerAfterPermission
+        val pendingCountry = pendingVpnCountryAfterPermission
+        pendingVpnServerAfterPermission = null
+        pendingVpnCountryAfterPermission = null
+        if (!granted) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.setAutoVpnEnabled(false)
+            }
+            _events.tryEmit(BrowserActionEvent.Message("VPN permission required for Auto VPN", isError = true))
+            return
+        }
+        if (specificServer != null) {
+            connectSpecificVpnServer(specificServer)
         } else {
-            _events.tryEmit(BrowserActionEvent.Message("Auto IP OFF"))
+            enableAndConnectAutoVpn(preferredCountryOverride = pendingCountry)
         }
     }
 
-    private suspend fun suspendConnectFastTunnel(browserId: String, browserName: String): Boolean {
-        if (!ProxyManager.isSupported()) return false
-        val existingState = _tunnelStatesByBrowser.value[browserId]
-        if (existingState is TunnelState.Connected) {
-            updateBrowserInState(browserId) { it.copy(freeIpEnabled = true) }
-            return true
-        }
-        val manager = tunnelManagerFor(browserId)
-        val result = manager.startTunnelFastSuspend()
-        if (result.isFailure) {
-            updateBrowserInState(browserId) { it.copy(freeIpEnabled = false) }
-            return false
-        }
-        val (localPort, node) = result.getOrThrow()
-        updateBrowserInState(browserId) { it.copy(freeIpEnabled = true, proxyEnabled = false) }
-        val nodeGeo = PrivacyFingerprintShield.IpGeoOverride(
-            countryCode = node.countryCode,
-            city = node.city,
-            latitude = node.lat,
-            longitude = node.lon
-        ).takeIf { it.isForeign }
-        applyNetworkGeoToBrowser(browserId, node.timezone, nodeGeo, reloadIfGeoChanged = false)
-        repository.setBrowserFreeIp(browserId, true)
-        repository.updateBrowserProxyEnabled(browserId, false)
-        localHeaderSanitizerProxy.closeSocketsForBrowser(browserId)
-
-        if (_activeBrowserId.value == browserId) {
-            setBrowserProxyState(browserId, ProxyState.Applying(browserId))
-            val routingApplied = CompletableDeferred<Boolean>()
-            reconcileNetworkProxyRouting(
-                silent = true,
-                forceRestartUtls = true,
-                onApplied = { routingApplied.complete(true) },
-                onError = { routingApplied.complete(false) }
-            )
-            val appliedOk = withTimeoutOrNull(950L) { routingApplied.await() } ?: true
-            if (!appliedOk) {
-                manager.stopTunnel()
-                updateBrowserInState(browserId) { it.copy(freeIpEnabled = false) }
-                repository.setBrowserFreeIp(browserId, false)
-                return false
+    private fun enableAndConnectAutoVpn(preferredCountryOverride: String? = null) {
+        val targetCountry = preferredCountryOverride ?: appSettings.value.autoVpnCountry
+        autoVpnManager.warmPoolAsync()
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setAutoVpnEnabled(true)
+            if (preferredCountryOverride != null) {
+                repository.setAutoVpnCountry(preferredCountryOverride)
+            }
+            val currentVpn = autoVpnManager.vpnState.value
+            val active = currentBrowser()
+            if (currentVpn !is AutoVpnState.Connected) {
+                _events.tryEmit(BrowserActionEvent.Message("Auto VPN ON — Connecting multi-country VPN..."))
+                val res = autoVpnManager.connectFastSuspend(
+                    preferredCountryCode = targetCountry,
+                    rotateToDifferentCountry = false
+                )
+                res.onSuccess { server ->
+                    if (active != null) {
+                        localHeaderSanitizerProxy.closeSocketsForBrowser(active.id)
+                        val latest = currentBrowser()
+                        if (latest?.id == active.id && latest.activeTab != null && latest.activeTab!!.url.isNotBlank()) {
+                            webViewStore.reload(latest.id, latest.activeTab!!.id)
+                        }
+                    }
+                    _events.tryEmit(BrowserActionEvent.Message("VPN Connected: ${server.countryDisplay} (${server.ip})"))
+                }.onFailure { err ->
+                    _events.tryEmit(BrowserActionEvent.Message(err.message ?: "VPN connection failed", isError = true))
+                }
+            } else {
+                _events.tryEmit(BrowserActionEvent.Message("Auto VPN ON (${currentVpn.server.countryDisplay})"))
             }
         }
+    }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            verifyTunnelExitGeoAsync(browserId, localPort, node.timezone, node.countryCode)
+    fun rotateVpnCountryOrServer(countryCode: String? = null) {
+        val prep = autoVpnManager.prepareVpnIntent()
+        if (prep != null) {
+            pendingVpnServerAfterPermission = null
+            pendingVpnCountryAfterPermission = countryCode ?: appSettings.value.autoVpnCountry
+            _events.tryEmit(BrowserActionEvent.RequestVpnPermission(prep))
+            return
         }
-        val countryPrefix = node.countryDisplay.takeIf { it.isNotBlank() }?.let { "$it • " }.orEmpty()
-        val tzTag = node.timezone.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-        _events.tryEmit(
-            BrowserActionEvent.Message("$browserName IP: ${countryPrefix}${node.displayHostPort} (${node.latencyMs}ms)$tzTag")
-        )
-        return true
+        val active = currentBrowser()
+        val chosenCountry = countryCode?.trim()?.uppercase() ?: appSettings.value.autoVpnCountry
+        val rotateDiff = countryCode == null
+        val activeId = active?.id.orEmpty()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            _events.tryEmit(BrowserActionEvent.Message("Switching VPN server..."))
+            val res = autoVpnManager.connectFastSuspend(
+                preferredCountryCode = chosenCountry,
+                rotateToDifferentCountry = rotateDiff
+            )
+            res.onSuccess { server ->
+                if (activeId.isNotBlank()) {
+                    localHeaderSanitizerProxy.closeSocketsForBrowser(activeId)
+                    val latest = currentBrowser()
+                    if (latest?.id == activeId && latest.activeTab != null && latest.activeTab!!.url.isNotBlank()) {
+                        webViewStore.reload(latest.id, latest.activeTab!!.id)
+                    }
+                }
+                _events.tryEmit(BrowserActionEvent.Message("VPN: ${server.countryDisplay} (${server.ip})"))
+            }.onFailure { err ->
+                _events.tryEmit(BrowserActionEvent.Message(err.message ?: "VPN switch failed", isError = true))
+            }
+        }
+        if (activeId.isNotBlank()) {
+            routingJobsByBrowser[activeId] = job
+        }
+    }
+
+    fun selectAutoVpnCountry(countryCode: String) {
+        val cleanCode = countryCode.trim().uppercase()
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setAutoVpnCountry(cleanCode)
+        }
+        val shouldConnect = appSettings.value.autoVpnEnabled || autoVpnManager.vpnState.value is AutoVpnState.Connected
+        if (shouldConnect) {
+            rotateVpnCountryOrServer(countryCode = cleanCode)
+        } else {
+            val label = if (cleanCode.isBlank()) "All Countries (Auto)" else cleanCode
+            _events.tryEmit(BrowserActionEvent.Message("VPN Country preference: $label"))
+        }
+    }
+
+    fun connectSpecificVpnServer(server: VpnServerNode) {
+        val prep = autoVpnManager.prepareVpnIntent()
+        if (prep != null) {
+            pendingVpnServerAfterPermission = server
+            pendingVpnCountryAfterPermission = null
+            _events.tryEmit(BrowserActionEvent.RequestVpnPermission(prep))
+            return
+        }
+        val active = currentBrowser()
+        val activeId = active?.id.orEmpty()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            repository.setAutoVpnEnabled(true)
+            _events.tryEmit(BrowserActionEvent.Message("Connecting ${server.countryDisplay} (${server.ip})..."))
+            val res = autoVpnManager.connectSpecificServerSuspend(server)
+            res.onSuccess { node ->
+                if (activeId.isNotBlank()) {
+                    localHeaderSanitizerProxy.closeSocketsForBrowser(activeId)
+                    val latest = currentBrowser()
+                    if (latest?.id == activeId && latest.activeTab != null && latest.activeTab!!.url.isNotBlank()) {
+                        webViewStore.reload(latest.id, latest.activeTab!!.id)
+                    }
+                }
+                _events.tryEmit(BrowserActionEvent.Message("VPN Connected: ${node.countryDisplay} (${node.ip})"))
+            }.onFailure { err ->
+                _events.tryEmit(BrowserActionEvent.Message(err.message ?: "VPN connection failed", isError = true))
+            }
+        }
+        if (activeId.isNotBlank()) {
+            routingJobsByBrowser[activeId] = job
+        }
+    }
+
+    fun refreshVpnServers() {
+        autoVpnManager.warmPoolAsync(forceRefresh = true)
     }
 
     fun toggleTunnel() {
@@ -2034,11 +2214,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val manager = tunnelManagerFor(browserId)
         val current = _tunnelStatesByBrowser.value[browserId] ?: TunnelState.Off
         if (current is TunnelState.Connected || current is TunnelState.Connecting) {
-            manuallyDisconnectedBrowsers.add(browserId)
             disconnectTunnelForBrowser(browserId)
             return
         }
-        manuallyDisconnectedBrowsers.remove(browserId)
         if (!ProxyManager.isSupported()) {
             _events.tryEmit(BrowserActionEvent.Message("Tunnel proxy routing not supported on this WebView", isError = true))
             return
@@ -2100,7 +2278,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun rotateTunnelIp() {
         val browser = currentBrowser() ?: return
         val browserId = browser.id
-        manuallyDisconnectedBrowsers.remove(browserId)
         val manager = tunnelManagerFor(browserId)
         manager.rotateIp(
             onRotated = { node, changeCount ->
@@ -3326,6 +3503,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         routingJobsByBrowser.clear()
         localHeaderSanitizerProxy.stop()
         utlsEngineManager.stopSyncOnDestroy()
+        autoVpnManager.release()
         tunnelManagers.values.forEach { it.stopTunnel() }
         tunnelManagers.clear()
         webViewStore.releaseAll()

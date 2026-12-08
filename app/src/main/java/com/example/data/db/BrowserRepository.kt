@@ -162,6 +162,16 @@ class BrowserRepository(
         appSettingsDao.updateAutoIpOnOpen(enabled)
     }
 
+    suspend fun setAutoVpnEnabled(enabled: Boolean) {
+        ensureSettingsInitialized()
+        appSettingsDao.updateAutoVpnEnabled(enabled)
+    }
+
+    suspend fun setAutoVpnCountry(countryCode: String) {
+        ensureSettingsInitialized()
+        appSettingsDao.updateAutoVpnCountry(countryCode.trim().uppercase())
+    }
+
     fun getPinnedLinks(browserId: String): Flow<List<PinnedLink>> =
         pinnedLinkDao.getLinksForBrowser(browserId)
 
@@ -258,7 +268,9 @@ class BrowserRepository(
         privacyShieldEnabled = privacyShieldEnabled,
         autoSignupEnabled = autoSignupEnabled,
         cameraPermissionEnabled = cameraPermissionEnabled,
-        autoIpOnOpenEnabled = autoIpOnOpenEnabled
+        autoIpOnOpenEnabled = autoIpOnOpenEnabled,
+        autoVpnEnabled = autoVpnEnabled,
+        autoVpnCountry = autoVpnCountry
     )
 
     companion object {

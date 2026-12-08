@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -65,8 +66,10 @@ fun BlastBrowserScreen(
     val appSettings by browserViewModel.appSettings.collectAsStateWithLifecycle()
     val proxyState by browserViewModel.proxyState.collectAsStateWithLifecycle()
     val tunnelState by browserViewModel.tunnelState.collectAsStateWithLifecycle()
-    val tunnelPoolSize by browserViewModel.tunnelPoolSize.collectAsStateWithLifecycle()
-    val isWarmingTunnelPool by browserViewModel.isWarmingTunnelPool.collectAsStateWithLifecycle()
+    val vpnState by browserViewModel.vpnState.collectAsStateWithLifecycle()
+    val vpnCountries by browserViewModel.vpnCountries.collectAsStateWithLifecycle()
+    val vpnServers by browserViewModel.vpnServers.collectAsStateWithLifecycle()
+    val isRefreshingVpnServers by browserViewModel.isRefreshingVpnServers.collectAsStateWithLifecycle()
     val utlsState by browserViewModel.utlsState.collectAsStateWithLifecycle()
     val clearInProgress by browserViewModel.clearInProgress.collectAsStateWithLifecycle()
     val cameraPermissionEnabled by browserViewModel.cameraPermissionEnabled.collectAsStateWithLifecycle()
@@ -96,6 +99,7 @@ fun BlastBrowserScreen(
     var showUserAgentSheet by remember { mutableStateOf(false) }
     var showPrivacyShieldDialog by remember { mutableStateOf(false) }
     var showTunnelDialog by remember { mutableStateOf(false) }
+    var showAutoVpnDialog by remember { mutableStateOf(false) }
     var showUtlsDialog by remember { mutableStateOf(false) }
     var showMultiProfileNotice by remember { mutableStateOf(false) }
     var showCameraSettingsDialog by remember { mutableStateOf(false) }
@@ -181,6 +185,32 @@ fun BlastBrowserScreen(
         browserViewModel.onUnknownSourcesResult()
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val granted = result.resultCode == Activity.RESULT_OK
+        browserViewModel.onVpnPermissionResult(granted)
+        if (granted) {
+            maybeRequestNotificationPermission()
+        }
+    }
+
     fun openAppDetailsSettings() {
         runCatching {
             context.startActivity(
@@ -231,6 +261,9 @@ fun BlastBrowserScreen(
                             popupMode = event.popupMode
                         )
                     )
+                }
+                is BrowserActionEvent.RequestVpnPermission -> {
+                    vpnPermissionLauncher.launch(event.prepareIntent)
                 }
             }
         }
@@ -328,8 +361,19 @@ fun BlastBrowserScreen(
                     configuredCookieKey = appSettings.cookieKey,
                     isSaveConfigured = appSettings.isSaveConfigured,
                     clearInProgress = clearInProgress,
-                    autoIpOnOpenEnabled = appSettings.autoIpOnOpenEnabled,
-                    onToggleAutoIpOnOpen = { browserViewModel.toggleAutoIpOnOpen() },
+                    autoVpnEnabled = appSettings.autoVpnEnabled,
+                    vpnState = vpnState,
+                    onToggleAutoVpn = {
+                        if (!appSettings.autoVpnEnabled && android.net.VpnService.prepare(context) == null) {
+                            maybeRequestNotificationPermission()
+                        }
+                        browserViewModel.toggleAutoVpn()
+                    },
+                    onRotateAutoVpn = { browserViewModel.rotateVpnCountryOrServer() },
+                    onShowAutoVpnDialog = {
+                        browserViewModel.refreshVpnServers()
+                        showAutoVpnDialog = true
+                    },
                     onToggleTunnel = { browserViewModel.toggleTunnel() },
                     onShowTunnelDialog = { showTunnelDialog = true },
                     onRotateTunnelIp = { browserViewModel.rotateTunnelIp() },
@@ -412,10 +456,20 @@ fun BlastBrowserScreen(
                             onToggleTunnel = { browserViewModel.toggleTunnel() },
                             onRotateTunnelIp = { browserViewModel.rotateTunnelIp() },
                             onShowTunnelDialog = { showTunnelDialog = true },
-                            autoIpOnOpenEnabled = appSettings.autoIpOnOpenEnabled,
-                            tunnelPoolSize = tunnelPoolSize,
-                            isWarmingPool = isWarmingTunnelPool,
-                            onToggleAutoIpOnOpen = { browserViewModel.toggleAutoIpOnOpen() },
+                            autoVpnEnabled = appSettings.autoVpnEnabled,
+                            vpnState = vpnState,
+                            vpnCountryCount = vpnCountries.size,
+                            onToggleAutoVpn = {
+                                if (!appSettings.autoVpnEnabled && android.net.VpnService.prepare(context) == null) {
+                                    maybeRequestNotificationPermission()
+                                }
+                                browserViewModel.toggleAutoVpn()
+                            },
+                            onRotateAutoVpn = { browserViewModel.rotateVpnCountryOrServer() },
+                            onShowAutoVpnDialog = {
+                                browserViewModel.refreshVpnServers()
+                                showAutoVpnDialog = true
+                            },
                             cameraEnabled = cameraPermissionEnabled,
                             onToggleCamera = { handleToggleCameraPermission() },
                             onOpenCameraSettings = { showCameraSettingsDialog = true },
@@ -655,14 +709,27 @@ fun BlastBrowserScreen(
         TunnelStatusDialog(
             tunnelState = tunnelState,
             customPoolText = browserViewModel.getCustomTunnelPool(),
-            autoIpOnOpenEnabled = appSettings.autoIpOnOpenEnabled,
-            tunnelPoolSize = tunnelPoolSize,
-            isWarmingPool = isWarmingTunnelPool,
-            onToggleAutoIpOnOpen = { browserViewModel.toggleAutoIpOnOpen() },
             onToggleTunnel = { browserViewModel.toggleTunnel() },
             onRotateIp = { browserViewModel.rotateTunnelIp() },
             onSaveCustomPool = { browserViewModel.saveCustomTunnelPool(it) },
             onDismiss = { showTunnelDialog = false }
+        )
+    }
+
+    if (showAutoVpnDialog) {
+        AutoVpnDialog(
+            vpnState = vpnState,
+            autoVpnEnabled = appSettings.autoVpnEnabled,
+            preferredCountryCode = appSettings.autoVpnCountry,
+            countries = vpnCountries,
+            servers = vpnServers,
+            isRefreshing = isRefreshingVpnServers,
+            onToggleAutoVpn = { browserViewModel.toggleAutoVpn() },
+            onSelectCountry = { code -> browserViewModel.selectAutoVpnCountry(code) },
+            onRotateCountryOrServer = { browserViewModel.rotateVpnCountryOrServer() },
+            onConnectServer = { server -> browserViewModel.connectSpecificVpnServer(server) },
+            onRefreshServers = { browserViewModel.refreshVpnServers() },
+            onDismiss = { showAutoVpnDialog = false }
         )
     }
 
